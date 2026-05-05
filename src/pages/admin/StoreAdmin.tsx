@@ -1,6 +1,7 @@
 import { useState, useEffect, lazy, Suspense } from 'react';
 import Layout from '@/components/Layout';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 import { 
     LayoutDashboard, 
     Package, 
@@ -15,7 +16,9 @@ import {
     Ticket,
     ShieldCheck,
     CreditCard,
-    Zap
+    Zap,
+    Truck,
+    MessageSquare
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { cn } from '@/lib/utils';
@@ -30,6 +33,7 @@ const OrderManager = lazy(() => import('@/components/store-admin/OrderManager'))
 const CategoryManager = lazy(() => import('@/components/store-admin/CategoryManager'));
 const LayoutManager = lazy(() => import('@/components/store-admin/LayoutManager'));
 const CouponManager = lazy(() => import('@/components/store-admin/CouponManager'));
+const ReviewsManager = lazy(() => import('@/components/store-admin/ReviewsManager'));
 const navigationGroups = [
     {
         title: "Overview",
@@ -44,6 +48,7 @@ const navigationGroups = [
             { id: 'products', label: 'Products', icon: Package },
             { id: 'categories', label: 'Categories', icon: Tags },
             { id: 'coupons', label: 'Coupons', icon: Ticket },
+            { id: 'reviews', label: 'Reviews', icon: MessageSquare },
         ]
     },
     {
@@ -61,6 +66,7 @@ const tabLabels: Record<string, { title: string; desc: string }> = {
     orders:     { title: 'Order Fulfilment',     desc: 'Track student purchases and manage shipments' },
     categories: { title: 'Product Categories', desc: 'Organise products by exam or subject' },
     coupons:    { title: 'Discount Coupons',    desc: 'Manage store-wide discount codes and offers' },
+    reviews:    { title: 'Customer Reviews',    desc: 'Moderate student feedback and star ratings' },
     layout:     { title: 'Storefront Layout',     desc: 'Design your store homepage — banners & sections' },
     settings:   { title: 'Store Settings',   desc: 'Configure currency, tax and store preferences' },
 };
@@ -200,6 +206,7 @@ export default function StoreAdmin() {
                                 {activeTab === 'orders'     && <OrderManager />}
                                 {activeTab === 'categories' && <CategoryManager />}
                                 {activeTab === 'coupons'    && <CouponManager />}
+                                {activeTab === 'reviews'    && <ReviewsManager />}
                                 {activeTab === 'layout'     && <LayoutManager />}
                                 {activeTab === 'settings'   && <StoreSettings />}
                             </div>
@@ -423,6 +430,33 @@ function StoreSettings() {
                         </p>
                     </div>
                 )}
+            </div>
+
+            {/* Free Shipping Configuration */}
+            <div className="bg-white dark:bg-slate-900 p-8 rounded-[2rem] border border-slate-100 dark:border-slate-800 shadow-sm">
+                <div className="flex items-center gap-4 mb-6">
+                    <div className="w-12 h-12 bg-emerald-50 dark:bg-emerald-900/30 rounded-2xl flex items-center justify-center">
+                        <Truck className="w-6 h-6 text-emerald-600 dark:text-emerald-400" />
+                    </div>
+                    <div>
+                        <h4 className="text-sm font-black uppercase tracking-widest text-slate-900 dark:text-white">Free Shipping Threshold</h4>
+                        <p className="text-[11px] text-slate-400 font-medium mt-0.5">
+                            Set a cart total threshold to offer free shipping and show a progress bar
+                        </p>
+                    </div>
+                </div>
+
+                <div className="space-y-2">
+                    <label className="text-[10px] font-black uppercase tracking-widest text-slate-400">Cart Total Threshold (€)</label>
+                    <Input 
+                        type="number"
+                        value={storeConfig.free_shipping_threshold || ''}
+                        onChange={(e) => setStoreConfig({ ...storeConfig, free_shipping_threshold: Number(e.target.value) })}
+                        placeholder="e.g. 100"
+                        className="h-12 rounded-2xl bg-slate-50 border-slate-100"
+                    />
+                    <p className="text-[10px] text-slate-400 font-medium mt-1">Set to 0 or leave empty to disable the free shipping progress bar.</p>
+                </div>
             </div>
 
             {/* Payment Mode Toggle */}

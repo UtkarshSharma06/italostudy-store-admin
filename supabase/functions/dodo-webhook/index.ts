@@ -145,6 +145,17 @@ serve(async (req: Request) => {
 
         // ── Calculate expiry & subscription tier ───────────────────────────────
         const planId = txn.plan_id || 'pro';
+
+        const VALID_PLAN_IDS = ['explorer', 'pro', 'elite', 'global'];
+        const isStoreTransaction = !VALID_PLAN_IDS.includes(planId);
+
+        if (isStoreTransaction) {
+            console.log(`Store order webhook handled: ${transactionId} - Skipping profile update.`);
+            return new Response(JSON.stringify({ received: true }), {
+                headers: { 'Content-Type': 'application/json' }, status: 200
+            });
+        }
+
         let tier = 'pro';
         if (planId === 'global' || planId === 'elite') tier = 'global';
         else if (planId === 'explorer') tier = 'initiate';

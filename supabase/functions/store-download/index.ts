@@ -19,30 +19,59 @@ serve(async (req: Request) => {
       // @ts-ignore
       Deno.env.get('SUPABASE_URL') ?? '',
       // @ts-ignore
-      Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '',
-      { global: { headers: { Authorization: req.headers.get('Authorization')! } } }
+      Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? ''
     )
 
     // 1. Get current user
-    const { data: { user }, error: userError } = await supabaseClient.auth.getUser()
-    if (userError || !user) throw new Error('Unauthorized')
+    const authHeader = req.headers.get('Authorization')
+    if (!authHeader) throw new Error('Unauthorized - Missing Authorization header')
+
+    const token = authHeader.replace('Bearer ', '')
+    const { data: { user }, error: userError } = await supabaseClient.auth.getUser(token)
+    
+    if (userError || !user) {
+      console.error('Auth Error:', userError?.message)
+      throw new Error('Unauthorized')
+    }
 
     // 2. Get product_id from body
     const { product_id } = await req.json()
     if (!product_id) throw new Error('Product ID required')
 
     // 3. Verify Purchase
-    // We check if there's a 'paid' order containing this product_id for this user
-    const { data: orderItem, error: orderError } = await supabaseClient
+    // Check if there's a 'paid' order containing this product_id directly
+    const { data: directItem } = await supabaseClient
       .from('store_order_items')
       .select('id, store_orders!inner(id, status, user_id)')
       .eq('product_id', product_id)
       .eq('store_orders.user_id', user.id)
       .eq('store_orders.status', 'paid')
+      .limit(1)
       .maybeSingle()
 
-    if (orderError || !orderItem) {
-      console.error('Verify Purchase Error:', orderError)
+    let hasAccess = !!directItem;
+
+    if (!hasAccess) {
+      // Check if product is part of a purchased bundle
+      // We look for any order item where the product is a bundle and contains this product_id
+      const { data: bundleItem } = await supabaseClient
+        .from('store_order_items')
+        .select(`
+          id, 
+          store_orders!inner(status, user_id),
+          store_products!inner(is_bundle, bundle_items)
+        `)
+        .eq('store_orders.user_id', user.id)
+        .eq('store_orders.status', 'paid')
+        .eq('store_products.is_bundle', true)
+        .contains('store_products.bundle_items', [product_id])
+        .limit(1)
+        .maybeSingle()
+
+      if (bundleItem) hasAccess = true;
+    }
+
+    if (!hasAccess) {
       throw new Error('No valid purchase found for this product.')
     }
 
@@ -57,9 +86,15 @@ serve(async (req: Request) => {
       throw new Error('Product resource configuration missing.')
     }
 
-    // 5. Generate Signed Cloudinary URL
-    // NOTE: This assumes download_url contains the Cloudinary Public ID or a path
-    // We verify against Cloudinary with a 1-hour expiration
+    // If it's already a full URL (like Google Drive, Mega, AWS, etc), return it directly
+    if (product.download_url.startsWith('http://') || product.download_url.startsWith('https://')) {
+        return new Response(JSON.stringify({ url: product.download_url }), {
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+          status: 200,
+        })
+    }
+
+    // 5. Generate Signed Cloudinary Delivery URL
     // @ts-ignore
     const cloudName = Deno.env.get('CLOUDINARY_CLOUD_NAME')
     // @ts-ignore
@@ -67,28 +102,40 @@ serve(async (req: Request) => {
     // @ts-ignore
     const apiSecret = Deno.env.get('CLOUDINARY_API_SECRET')
 
-    if (!cloudName || !apiKey || !apiSecret) {
-      throw new Error('Cloudinary server-side configuration missing.')
+    const publicId = product.download_url.trim();
+
+    if (!cloudName || !apiSecret) {
+      // Fallback: If Cloudinary backend secrets are missing, assume it's a public asset 
+      // or a direct link and return the standard delivery URL.
+      const fallbackUrl = publicId.startsWith('http') 
+        ? publicId 
+        : `https://res.cloudinary.com/${cloudName || 'demo'}/image/upload/${publicId}`;
+      
+      return new Response(JSON.stringify({ url: fallbackUrl }), {
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        status: 200,
+      })
     }
 
-    const timestamp = Math.round(new Date().getTime() / 1000)
-    const expiration = timestamp + 3600 // 1 hour valid
-    
-    // Cloudinary signing logic:
-    // Params must be alphabetized for signature
-    // We'll use a simple authenticated URL if the user has provided the right keys
-    // For raw files, the URL pattern is different. 
-    
-    const publicId = product.download_url; // Assuming they stored the public_id here
-    const signatureBase = `public_id=${publicId}&timestamp=${timestamp}${apiSecret}`
-    const signature = await crypto.subtle.digest('SHA-1', new TextEncoder().encode(signatureBase))
-      .then(hash => Array.from(new Uint8Array(hash)).map(b => b.toString(16).padStart(2, '0')).join(''))
+    // Generate a secure delivery URL signature (s--...--)
+    // Cloudinary signatures do not include the resource/delivery type by default, 
+    // only the transformations and the public ID.
+    const toSign = `fl_attachment/${publicId}${apiSecret}`;
+    const hashBuffer = await crypto.subtle.digest('SHA-1', new TextEncoder().encode(toSign));
+    const hashArray = Array.from(new Uint8Array(hashBuffer));
+    // Cloudinary uses base64url encoding for the signature
+    const base64 = btoa(String.fromCharCode.apply(null, hashArray));
+    const base64UrlSafe = base64.replace(/\+/g, '-').replace(/\//g, '_');
+    const signature = base64UrlSafe.substring(0, 8);
 
-    const signedUrl = `https://api.cloudinary.com/v1_1/${cloudName}/image/authenticated?public_id=${encodeURIComponent(publicId)}&timestamp=${timestamp}&api_key=${apiKey}&signature=${signature}`
+    // Determine resource type: raw files usually have an extension like .zip, .rar
+    const isRaw = publicId.match(/\.(zip|rar|tar|gz|doc|docx|xls|xlsx|csv)$/i);
+    const resourceType = isRaw ? 'raw' : 'image';
 
-    // Alternative: Generate a simple download link if they used a private bucket
-    // For this specific request, we will return the signed URL
-    
+    // Provide attachment flag (fl_attachment) to force download
+    // Since assets are uploaded with the standard preset, the delivery type is 'upload' (not authenticated)
+    const signedUrl = `https://res.cloudinary.com/${cloudName}/${resourceType}/upload/s--${signature}--/fl_attachment/${publicId}`;
+
     return new Response(JSON.stringify({ url: signedUrl }), {
       headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       status: 200,

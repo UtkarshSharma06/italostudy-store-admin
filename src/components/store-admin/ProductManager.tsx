@@ -22,9 +22,14 @@ import {
     AlertCircle,
     Copy,
     ExternalLink,
+    ChevronLeft,
+    ChevronRight,
+    ArrowLeft,
+    ArrowRight,
     Upload,
     Link as LinkIcon,
-    ShieldCheck
+    ShieldCheck,
+    Check
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { cn } from '@/lib/utils';
@@ -46,6 +51,14 @@ interface Product {
     is_bundle?: boolean;
     bundle_items?: string[];
     created_at: string;
+    whats_included?: string[];
+    seo_title?: string;
+    seo_description?: string;
+    seo_keywords?: string[];
+    faqs?: { question: string; answer: string }[];
+    canonical_url?: string;
+    sale_ends_at?: string | null;
+    sample_url?: string | null;
 }
 
 interface Category {
@@ -59,6 +72,8 @@ export default function ProductManager() {
     const [categories, setCategories] = useState<Category[]>([]);
     const [isLoading, setIsLoading] = useState(true);
     const [isSubmitting, setIsSubmitting] = useState(false);
+    const [isImportingReviews, setIsImportingReviews] = useState(false);
+    const [externalUrl, setExternalUrl] = useState('');
     const [searchQuery, setSearchQuery] = useState('');
     const [typeFilter, setTypeFilter] = useState<'all' | 'digital' | 'physical' | 'bundle'>('all');
 
@@ -78,10 +93,18 @@ export default function ProductManager() {
         download_url: '',
         is_bundle: false,
         bundle_items: [] as string[],
+        whats_included: [] as string[],
+        seo_title: '',
+        seo_description: '',
+        seo_keywords: [] as string[],
+        faqs: [] as { question: string; answer: string }[],
+        canonical_url: '',
         gst_percentage: '18',
-        is_active: true
+        is_active: true,
+        sale_ends_at: '',
+        sample_url: '',
+        prefilled_reviews: ''
     });
-    const [externalUrl, setExternalUrl] = useState('');
 
     useEffect(() => {
         fetchProducts();
@@ -121,8 +144,10 @@ export default function ProductManager() {
 
         setIsSubmitting(true);
 
+        const { prefilled_reviews, ...sanitizedFormData } = formData;
+
         const productData = {
-            ...formData,
+            ...sanitizedFormData,
             images: currentImages,
             price: parseFloat(formData.price),
             discount_price: formData.discount_price ? parseFloat(formData.discount_price) : null,
@@ -130,11 +155,15 @@ export default function ProductManager() {
             gst_percentage: parseInt(formData.gst_percentage || '18'),
             slug: formData.slug || formData.title.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
             download_url: formData.type === 'digital' ? formData.download_url : null,
+            sample_url: formData.type === 'digital' ? formData.sample_url : null,
+            sale_ends_at: formData.sale_ends_at || null,
             category_id: formData.category_id || null,
             bundle_items: formData.is_bundle ? formData.bundle_items : []
         };
 
         try {
+            let productId = editingId;
+
             if (editingId) {
                 const { error } = await (supabase.from('store_products' as any) as any)
                     .update(productData)
@@ -142,11 +171,17 @@ export default function ProductManager() {
                 if (error) throw error;
                 toast({ title: 'Success', description: 'Product updated.' });
             } else {
-                const { error } = await (supabase.from('store_products' as any) as any)
-                    .insert([productData]);
+                const { data, error } = await (supabase.from('store_products' as any) as any)
+                    .insert([productData])
+                    .select('id')
+                    .single();
                 if (error) throw error;
+                productId = data.id;
                 toast({ title: 'Success', description: 'Product created.' });
             }
+
+
+
             setIsFormOpen(false);
             resetForm();
             fetchProducts();
@@ -154,6 +189,47 @@ export default function ProductManager() {
             toast({ title: 'Error', description: error.message, variant: 'destructive' });
         } finally {
             setIsSubmitting(false);
+        }
+    };
+
+    const handleImportReviews = async () => {
+        if (!editingId || !formData.prefilled_reviews.trim()) {
+            toast({ title: 'Wait!', description: 'Please select a product to edit and paste some JSON reviews first.', variant: 'destructive' });
+            return;
+        }
+
+        setIsImportingReviews(true);
+        try {
+            let jsonContent = formData.prefilled_reviews.trim();
+            if (jsonContent.startsWith('```')) {
+                jsonContent = jsonContent.replace(/^```(?:json)?\n?/, '').replace(/\n?```$/, '');
+            }
+            
+            const reviews = JSON.parse(jsonContent);
+            if (!Array.isArray(reviews)) throw new Error('JSON must be an array of reviews.');
+
+            const { data: { user } } = await supabase.auth.getUser();
+            
+            const reviewsToInsert = reviews.map(r => ({
+                product_id: editingId,
+                user_id: user?.id || null,
+                rating: r.rating || 5,
+                title: r.title || 'Review',
+                body: r.body || '',
+                user_name: r.user_name || 'Verified Student',
+                is_approved: true,
+                created_at: r.created_at || new Date().toISOString()
+            }));
+
+            const { error } = await (supabase.from('store_reviews' as any) as any).insert(reviewsToInsert);
+            if (error) throw error;
+
+            toast({ title: 'Success!', description: `${reviews.length} reviews imported successfully.` });
+            setFormData(prev => ({ ...prev, prefilled_reviews: '' }));
+        } catch (err: any) {
+            toast({ title: 'Import Failed', description: err.message, variant: 'destructive' });
+        } finally {
+            setIsImportingReviews(false);
         }
     };
 
@@ -171,8 +247,17 @@ export default function ProductManager() {
             download_url: '',
             is_bundle: false,
             bundle_items: [],
+            whats_included: [],
+            seo_title: '',
+            seo_description: '',
+            seo_keywords: [],
+            faqs: [],
+            canonical_url: '',
             gst_percentage: '18',
-            is_active: true
+            is_active: true,
+            sale_ends_at: '',
+            sample_url: '',
+            prefilled_reviews: ''
         });
         setEditingId(null);
         setExternalUrl('');
@@ -193,8 +278,17 @@ export default function ProductManager() {
             download_url: product.download_url || '',
             is_bundle: !!product.is_bundle,
             bundle_items: product.bundle_items || [],
+            whats_included: product.whats_included || [],
+            seo_title: product.seo_title || '',
+            seo_description: product.seo_description || '',
+            seo_keywords: product.seo_keywords || [],
+            faqs: product.faqs || [],
+            canonical_url: product.canonical_url || '',
             gst_percentage: (product as any).gst_percentage?.toString() || '18',
-            is_active: product.is_active
+            is_active: product.is_active,
+            sale_ends_at: product.sale_ends_at ? new Date(product.sale_ends_at).toISOString().slice(0, 16) : '',
+            sample_url: product.sample_url || '',
+            prefilled_reviews: ''
         });
         setIsFormOpen(true);
     };
@@ -230,6 +324,15 @@ export default function ProductManager() {
             ...prev,
             images: prev.images.filter((_, i) => i !== index)
         }));
+    };
+
+    const moveImage = (index: number, direction: 'left' | 'right') => {
+        const newImages = [...formData.images];
+        const targetIndex = direction === 'left' ? index - 1 : index + 1;
+        if (targetIndex < 0 || targetIndex >= newImages.length) return;
+        
+        [newImages[index], newImages[targetIndex]] = [newImages[targetIndex], newImages[index]];
+        setFormData(prev => ({ ...prev, images: newImages }));
     };
 
     const addExternalImage = () => {
@@ -419,6 +522,17 @@ export default function ProductManager() {
                                     </div>
 
                                     <div className="space-y-2 col-span-2">
+                                        <Label className="text-[10px] font-black uppercase tracking-widest text-slate-400">URL Slug (How it appears in browser address bar)</Label>
+                                        <Input 
+                                            value={formData.slug} 
+                                            onChange={(e) => setFormData({...formData, slug: e.target.value})}
+                                            placeholder="biology-masterclass-pdf"
+                                            className="h-10 rounded-xl bg-slate-50 border-slate-100 text-xs font-mono"
+                                        />
+                                        <p className="text-[9px] text-slate-400 font-medium">Leave empty to auto-generate from title. Use lowercase and hyphens only.</p>
+                                    </div>
+
+                                    <div className="space-y-2 col-span-2">
                                         <Label className="text-[10px] font-black uppercase tracking-widest text-slate-400">Description</Label>
                                         <Textarea 
                                             value={formData.description} 
@@ -448,6 +562,17 @@ export default function ProductManager() {
                                             value={formData.discount_price} 
                                             onChange={(e) => setFormData({...formData, discount_price: e.target.value})}
                                             className="h-12 rounded-2xl bg-slate-50 border-slate-100"
+                                        />
+                                    </div>
+
+                                    <div className="space-y-2 col-span-2 p-5 bg-amber-50/50 border border-amber-100 rounded-3xl">
+                                        <Label className="text-[10px] font-black uppercase tracking-widest text-amber-900 flex items-center gap-1.5"><AlertCircle className="w-3.5 h-3.5 text-amber-500" /> Flash Sale Countdown (Optional)</Label>
+                                        <p className="text-[10px] text-amber-600/70 font-medium mb-2">Set a date to show a live countdown timer on the product page.</p>
+                                        <Input 
+                                            type="datetime-local"
+                                            value={formData.sale_ends_at} 
+                                            onChange={(e) => setFormData({...formData, sale_ends_at: e.target.value})}
+                                            className="h-12 rounded-2xl bg-white border-amber-200 focus:ring-amber-500"
                                         />
                                     </div>
 
@@ -504,6 +629,15 @@ export default function ProductManager() {
                                                 placeholder="Enter Cloudinary Public ID (e.g. store/biology-book)"
                                                 className="h-12 rounded-2xl bg-slate-50 border-slate-100"
                                             />
+                                            <div className="mt-4 pt-4 border-t border-indigo-100/50">
+                                                <Label className="text-[10px] font-black uppercase tracking-widest text-slate-400">Free Sample URL (Optional)</Label>
+                                                <Input 
+                                                    value={formData.sample_url} 
+                                                    onChange={(e) => setFormData({...formData, sample_url: e.target.value})}
+                                                    placeholder="Enter a link to a free PDF preview..."
+                                                    className="h-12 rounded-2xl bg-white border-indigo-100 mt-2"
+                                                />
+                                            </div>
                                             <div className="space-y-1.5 px-1 pt-1">
                                                 <p className="text-[10px] text-slate-500 font-medium flex items-center gap-1.5">
                                                     <AlertCircle className="w-3 h-3 text-indigo-600" />
@@ -579,13 +713,34 @@ export default function ProductManager() {
                                             {formData.images.map((url, i) => (
                                                 <div key={i} className="aspect-square rounded-2xl bg-slate-50 border border-slate-100 overflow-hidden relative group">
                                                     <img src={url} alt={`Product ${i}`} className="w-full h-full object-cover" />
-                                                    <button 
-                                                        type="button" 
-                                                        onClick={() => removeImage(i)}
-                                                        className="absolute top-1 right-1 w-6 h-6 rounded-full bg-white/90 backdrop-blur-sm flex items-center justify-center text-rose-500 shadow-sm opacity-0 group-hover:opacity-100 transition-opacity"
-                                                    >
-                                                        <X className="w-4 h-4" />
-                                                    </button>
+                                                    <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-2">
+                                                        <button 
+                                                            type="button" 
+                                                            onClick={() => moveImage(i, 'left')}
+                                                            disabled={i === 0}
+                                                            className="w-8 h-8 rounded-full bg-white text-slate-900 flex items-center justify-center shadow-sm disabled:opacity-30 disabled:cursor-not-allowed hover:bg-indigo-50"
+                                                        >
+                                                            <ArrowLeft className="w-4 h-4" />
+                                                        </button>
+                                                        <button 
+                                                            type="button" 
+                                                            onClick={() => moveImage(i, 'right')}
+                                                            disabled={i === formData.images.length - 1}
+                                                            className="w-8 h-8 rounded-full bg-white text-slate-900 flex items-center justify-center shadow-sm disabled:opacity-30 disabled:cursor-not-allowed hover:bg-indigo-50"
+                                                        >
+                                                            <ArrowRight className="w-4 h-4" />
+                                                        </button>
+                                                        <button 
+                                                            type="button" 
+                                                            onClick={() => removeImage(i)}
+                                                            className="w-8 h-8 rounded-full bg-rose-500 text-white flex items-center justify-center shadow-sm hover:bg-rose-600"
+                                                        >
+                                                            <Trash2 className="w-4 h-4" />
+                                                        </button>
+                                                    </div>
+                                                    {i === 0 && (
+                                                        <div className="absolute top-2 left-2 px-2 py-0.5 bg-indigo-600 text-white text-[8px] font-black uppercase tracking-widest rounded-full">Primary</div>
+                                                    )}
                                                 </div>
                                             ))}
                                             <div className="aspect-square rounded-2xl border-2 border-dashed border-slate-100 flex flex-col items-center justify-center gap-2 hover:border-indigo-500 hover:bg-indigo-50 transition-all cursor-pointer relative">
@@ -628,6 +783,190 @@ export default function ProductManager() {
                                             </Button>
                                         </div>
                                         <p className="text-[9px] font-black text-slate-400 uppercase tracking-widest mt-2">Supports Cloudinary & Direct Links</p>
+                                    </div>
+
+                                    {/* What's included section */}
+                                    <div className="space-y-4 col-span-2 p-6 bg-emerald-50/50 rounded-[2rem] border border-emerald-100">
+                                        <div className="flex items-center justify-between">
+                                            <div>
+                                                <Label className="text-[10px] font-black uppercase tracking-widest text-emerald-900">What's Included List</Label>
+                                                <p className="text-[10px] text-emerald-600/70 font-medium">Add bullet points that will appear on the product page</p>
+                                            </div>
+                                            <Button 
+                                                type="button" 
+                                                size="sm" 
+                                                variant="ghost" 
+                                                onClick={() => setFormData(p => ({ ...p, whats_included: [...p.whats_included, ''] }))}
+                                                className="h-8 rounded-xl text-emerald-600 hover:bg-emerald-100/50"
+                                            >
+                                                <Plus className="w-4 h-4 mr-2" /> Add Point
+                                            </Button>
+                                        </div>
+
+                                        <div className="space-y-3">
+                                            {formData.whats_included.map((point, idx) => (
+                                                <div key={idx} className="flex gap-2">
+                                                    <div className="flex-1 relative">
+                                                        <Check className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-emerald-500" />
+                                                        <Input 
+                                                            value={point}
+                                                            onChange={(e) => {
+                                                                const newList = [...formData.whats_included];
+                                                                newList[idx] = e.target.value;
+                                                                setFormData(p => ({ ...p, whats_included: newList }));
+                                                            }}
+                                                            placeholder="e.g. 500+ Practice Questions"
+                                                            className="h-10 pl-10 rounded-xl bg-white border-emerald-100 text-xs"
+                                                        />
+                                                    </div>
+                                                    <Button 
+                                                        type="button" 
+                                                        size="sm" 
+                                                        variant="ghost" 
+                                                        onClick={() => {
+                                                            const newList = formData.whats_included.filter((_, i) => i !== idx);
+                                                            setFormData(p => ({ ...p, whats_included: newList }));
+                                                        }}
+                                                        className="h-10 w-10 p-0 rounded-xl text-rose-500 hover:bg-rose-50"
+                                                    >
+                                                        <Trash2 className="w-4 h-4" />
+                                                    </Button>
+                                                </div>
+                                            ))}
+                                            {formData.whats_included.length === 0 && (
+                                                <div className="py-4 text-center border-2 border-dashed border-emerald-100 rounded-2xl">
+                                                    <p className="text-[10px] font-bold text-emerald-400 uppercase tracking-widest">No custom points added. Using defaults.</p>
+                                                </div>
+                                            )}
+                                        </div>
+                                    </div>
+
+                                    {/* Advanced SEO & FAQ Section */}
+                                    <div className="space-y-6 col-span-2 p-8 bg-indigo-50/30 rounded-[3rem] border border-indigo-100/50">
+                                        <div className="flex items-center gap-3">
+                                            <div className="w-10 h-10 rounded-2xl bg-indigo-600 flex items-center justify-center text-white shadow-lg shadow-indigo-200">
+                                                <Search className="w-5 h-5" />
+                                            </div>
+                                            <div>
+                                                <h3 className="text-lg font-black text-slate-900 tracking-tight">Google Search Performance</h3>
+                                                <p className="text-[10px] text-slate-500 font-medium uppercase tracking-widest">Real SEO Meta & FAQ Schema</p>
+                                            </div>
+                                        </div>
+
+                                        <div className="grid grid-cols-1 gap-5">
+                                            <div className="space-y-2">
+                                                <Label className="text-[10px] font-black uppercase tracking-widest text-slate-400">Custom SEO Title (Overrides Product Title)</Label>
+                                                <Input 
+                                                    value={formData.seo_title} 
+                                                    onChange={(e) => setFormData({...formData, seo_title: e.target.value})}
+                                                    placeholder="e.g. Best CENT-S Prep Book 2026 | 600+ Questions & Mocks"
+                                                    className="h-11 rounded-xl bg-white border-indigo-100"
+                                                />
+                                            </div>
+
+                                            <div className="space-y-2">
+                                                <Label className="text-[10px] font-black uppercase tracking-widest text-slate-400">Meta Description (Snippet for Google)</Label>
+                                                <Textarea 
+                                                    value={formData.seo_description} 
+                                                    onChange={(e) => setFormData({...formData, seo_description: e.target.value})}
+                                                    placeholder="Write a compelling 160-character summary to get more clicks..."
+                                                    className="rounded-xl bg-white border-indigo-100 min-h-[80px]"
+                                                />
+                                            </div>
+
+                                            <div className="space-y-2">
+                                                <Label className="text-[10px] font-black uppercase tracking-widest text-slate-400">Canonical URL (Optional)</Label>
+                                                <Input 
+                                                    value={formData.canonical_url} 
+                                                    onChange={(e) => setFormData({...formData, canonical_url: e.target.value})}
+                                                    placeholder="https://italostudy.com/original-source"
+                                                    className="h-11 rounded-xl bg-white border-indigo-100"
+                                                />
+                                            </div>
+
+                                            <div className="pt-6 border-t border-indigo-100/30 space-y-3">
+                                                <div className="flex items-center justify-between">
+                                                    <div>
+                                                        <Label className="text-[10px] font-black uppercase tracking-widest text-slate-400">Prefilled Reviews (JSON Format)</Label>
+                                                        <p className="text-[10px] text-slate-400 font-medium">Paste an array of reviews to pre-fill this product.</p>
+                                                    </div>
+                                                    <Button 
+                                                        type="button"
+                                                        onClick={handleImportReviews}
+                                                        disabled={isImportingReviews || !formData.prefilled_reviews.trim()}
+                                                        className="h-8 px-4 bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-black uppercase tracking-widest rounded-lg transition-all active:scale-95"
+                                                    >
+                                                        {isImportingReviews ? <Loader2 className="w-3 h-3 animate-spin mr-2" /> : <Upload className="w-3 h-3 mr-2" />}
+                                                        Import Reviews
+                                                    </Button>
+                                                </div>
+                                                <Textarea 
+                                                    value={formData.prefilled_reviews} 
+                                                    onChange={(e) => setFormData({...formData, prefilled_reviews: e.target.value})}
+                                                    placeholder='[{"rating": 5, "title": "Excellent!", "body": "Great book", "user_name": "Mario"}]'
+                                                    className="rounded-xl bg-white border-indigo-100 font-mono text-[10px] min-h-[120px]"
+                                                />
+                                            </div>
+
+                                            {/* FAQ Builder */}
+                                            <div className="space-y-4 pt-2">
+                                                <div className="flex items-center justify-between">
+                                                    <Label className="text-[10px] font-black uppercase tracking-widest text-slate-900">Product FAQs (Appears in Google Rich Results)</Label>
+                                                    <Button 
+                                                        type="button" 
+                                                        size="sm" 
+                                                        variant="outline" 
+                                                        onClick={() => setFormData(p => ({ ...p, faqs: [...p.faqs, { question: '', answer: '' }] }))}
+                                                        className="h-8 rounded-xl border-indigo-200 text-indigo-600 hover:bg-indigo-50"
+                                                    >
+                                                        <Plus className="w-4 h-4 mr-2" /> Add FAQ
+                                                    </Button>
+                                                </div>
+
+                                                <div className="space-y-3">
+                                                    {formData.faqs.map((faq, idx) => (
+                                                        <div key={idx} className="p-4 bg-white rounded-2xl border border-indigo-100 space-y-3 relative group/faq">
+                                                            <button 
+                                                                type="button"
+                                                                onClick={() => {
+                                                                    const newList = formData.faqs.filter((_, i) => i !== idx);
+                                                                    setFormData(p => ({ ...p, faqs: newList }));
+                                                                }}
+                                                                className="absolute top-2 right-2 p-1 text-slate-300 hover:text-rose-500 transition-colors"
+                                                            >
+                                                                <Trash2 className="w-4 h-4" />
+                                                            </button>
+                                                            <div className="space-y-1.5">
+                                                                <span className="text-[9px] font-black text-indigo-600 uppercase tracking-widest">Question</span>
+                                                                <Input 
+                                                                    value={faq.question}
+                                                                    onChange={(e) => {
+                                                                        const newList = [...formData.faqs];
+                                                                        newList[idx].question = e.target.value;
+                                                                        setFormData(p => ({ ...p, faqs: newList }));
+                                                                    }}
+                                                                    placeholder="e.g. Is this book updated for 2026?"
+                                                                    className="h-9 rounded-lg border-slate-100 text-xs font-bold"
+                                                                />
+                                                            </div>
+                                                            <div className="space-y-1.5">
+                                                                <span className="text-[9px] font-black text-indigo-600 uppercase tracking-widest">Answer</span>
+                                                                <Textarea 
+                                                                    value={faq.answer}
+                                                                    onChange={(e) => {
+                                                                        const newList = [...formData.faqs];
+                                                                        newList[idx].answer = e.target.value;
+                                                                        setFormData(p => ({ ...p, faqs: newList }));
+                                                                    }}
+                                                                    placeholder="Yes, we update all resources annually..."
+                                                                    className="rounded-lg border-slate-100 text-xs min-h-[60px]"
+                                                                />
+                                                            </div>
+                                                        </div>
+                                                    ))}
+                                                </div>
+                                            </div>
+                                        </div>
                                     </div>
                                 </div>
                             </form>

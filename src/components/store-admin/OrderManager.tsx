@@ -1,15 +1,25 @@
 import { useState, useEffect } from 'react';
 
 import { supabase } from '@/integrations/supabase/client';
-import {
-    Search, Clock, CheckCircle2, Truck, XCircle, RefreshCw,
-    ChevronDown, ExternalLink, Package, Monitor, X,
-    AlertTriangle, Check, Loader2, Eye, FileText
+import { 
+    Search, Clock, CheckCircle2, Truck, XCircle, RefreshCw, 
+    ChevronDown, ExternalLink, Package, Monitor, X, 
+    AlertTriangle, Check, Loader2, Eye, FileText,
+    Download, Trash2, Filter, BarChart3, TrendingUp,
+    User, Calendar, Euro, FileDown, MoreHorizontal,
+    ArrowUpRight, ArrowDownRight, History
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { cn } from '@/lib/utils';
-import { format } from 'date-fns';
+import { format, startOfMonth, endOfMonth, subDays, isWithinInterval, startOfDay, endOfDay } from 'date-fns';
 import { toast } from 'sonner';
+import { 
+    AreaChart, Area, XAxis, YAxis, CartesianGrid, 
+    Tooltip as RechartsTooltip, ResponsiveContainer, 
+    BarChart, Bar, Cell 
+} from 'recharts';
+import jsPDF from 'jspdf';
+import autoTable from 'jspdf-autotable';
 
 interface OrderItem {
     id: string;
@@ -37,9 +47,20 @@ interface Order {
     tracking_url: string | null;
     admin_notes: string | null;
     user_id: string;
-    profiles?: { display_name: string | null; email: string | null; };
+    customer?: { display_name: string | null; email: string | null; };
     order_items?: OrderItem[];
     payment_method: string | null;
+    payment_intent_id: string | null;
+}
+
+interface OrderLog {
+    id: string;
+    action: string;
+    previous_state: string;
+    new_state: string;
+    notes: string;
+    created_at: string;
+    profiles?: { display_name: string };
 }
 
 const statusConfig: Record<string, { label: string; icon: any; color: string; bg: string }> = {
@@ -61,13 +82,37 @@ export default function OrderManager() {
     const [selectedOrder,  setSelectedOrder]  = useState<Order | null>(null);
     const [isUpdating,     setIsUpdating]     = useState(false);
 
+    // Advanced State
+    const [selectedOrderIds, setSelectedOrderIds] = useState<string[]>([]);
+    const [showAnalytics,     setShowAnalytics]     = useState(true);
+    const [dateRange,        setDateRange]        = useState<{ start: Date | null, end: Date | null }>({
+        start: subDays(new Date(), 30),
+        end: new Date()
+    });
+    const [priceRange,       setPriceRange]       = useState({ min: 0, max: 1000 });
+    const [orderLogs,        setOrderLogs]        = useState<OrderLog[]>([]);
+    const [customerHistory,  setCustomerHistory]  = useState<{ count: number, total: number }>({ count: 0, total: 0 });
+
     // Edit panel state
     const [editTracking,  setEditTracking]  = useState('');
     const [editTrackingUrl, setEditTrackingUrl] = useState('');
     const [editNotes,     setEditNotes]     = useState('');
     const [editStatus,    setEditStatus]    = useState('');
 
-    useEffect(() => { fetchOrders(); }, []);
+    useEffect(() => { 
+        fetchOrders(); 
+        
+        // Setup Real-time listener
+        const channel = supabase
+            .channel('orders-realtime')
+            .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'store_orders' }, () => {
+                toast.info('New order received!', { icon: <Package className="w-4 h-4" /> });
+                fetchOrders();
+            })
+            .subscribe();
+
+        return () => { supabase.removeChannel(channel); };
+    }, []);
 
     const fetchOrders = async () => {
         setIsLoading(true);
@@ -101,20 +146,52 @@ export default function OrderManager() {
         }
     };
 
-    const openOrder = (order: Order) => {
+    const openOrder = async (order: Order) => {
         setSelectedOrder(order);
         setEditTracking(order.tracking_number || '');
         setEditTrackingUrl(order.tracking_url || '');
         setEditNotes(order.admin_notes || '');
         setEditStatus(order.status);
+        
+        // Fetch logs and history
+        fetchOrderLogs(order.id);
+        fetchCustomerHistory(order.user_id);
+    };
+
+    const fetchOrderLogs = async (orderId: string) => {
+        const { data } = await supabase
+            .from('store_order_logs' as any)
+            .select('*, profiles:admin_id(display_name)')
+            .eq('order_id', orderId)
+            .order('created_at', { ascending: false });
+        setOrderLogs((data as any) || []);
+    };
+
+    const fetchCustomerHistory = async (userId: string) => {
+        const { data } = await supabase
+            .from('store_orders' as any)
+            .select('total_amount')
+            .eq('user_id', userId)
+            .in('status', ['paid', 'shipped', 'delivered']);
+        
+        if (data) {
+            setCustomerHistory({
+                count: data.length,
+                total: data.reduce((sum, o: any) => sum + Number(o.total_amount), 0)
+            });
+        }
     };
 
     const saveOrder = async () => {
         if (!selectedOrder) return;
         setIsUpdating(true);
+        
+        const oldStatus = selectedOrder.status;
+        const newStatus = editStatus;
+
         const { error } = await (supabase.from('store_orders' as any) as any)
             .update({
-                status: editStatus,
+                status: newStatus,
                 tracking_number: editTracking || null,
                 tracking_url: editTrackingUrl || null,
                 admin_notes: editNotes || null,
@@ -124,29 +201,253 @@ export default function OrderManager() {
         if (error) {
             toast.error('Update failed: ' + error.message);
         } else {
+            // Log the change
+            if (oldStatus !== newStatus) {
+                const { data: { user } } = await supabase.auth.getUser();
+                await supabase.from('store_order_logs' as any).insert([{
+                    order_id: selectedOrder.id,
+                    admin_id: user?.id,
+                    action: 'status_change',
+                    previous_state: oldStatus,
+                    new_state: newStatus,
+                    notes: editNotes || 'Status updated by admin'
+                }]);
+            }
+
             toast.success('Order updated!');
-            fetchOrders(); // Refresh to ensure data sync
+            fetchOrders(); 
+            setSelectedOrder(null);
         }
         setIsUpdating(false);
     };
 
     const quickStatus = async (orderId: string, newStatus: string) => {
+        const order = orders.find(o => o.id === orderId);
+        if (!order) return;
+
         const { error } = await (supabase.from('store_orders' as any) as any)
             .update({ status: newStatus })
             .eq('id', orderId);
+            
         if (error) { toast.error('Update failed'); return; }
+
+        const { data: { user } } = await supabase.auth.getUser();
+        await supabase.from('store_order_logs' as any).insert([{
+            order_id: orderId,
+            admin_id: user?.id,
+            action: 'quick_status',
+            previous_state: order.status,
+            new_state: newStatus,
+            notes: 'Quick status update from table'
+        }]);
+
         toast.success(`Order marked as ${newStatus}`);
-        setOrders(orders.map(o => o.id === orderId ? { ...o, status: newStatus as any } : o));
+        fetchOrders();
+    };
+
+    const batchUpdateStatus = async (newStatus: string) => {
+        if (selectedOrderIds.length === 0) return;
+        setIsUpdating(true);
+        try {
+            const { error } = await supabase
+                .from('store_orders' as any)
+                .update({ status: newStatus })
+                .in('id', selectedOrderIds);
+            
+            if (error) throw error;
+            
+            toast.success(`${selectedOrderIds.length} orders updated to ${newStatus}`);
+            setSelectedOrderIds([]);
+            fetchOrders();
+        } catch (e: any) {
+            toast.error(e.message);
+        } finally {
+            setIsUpdating(false);
+        }
+    };
+
+    const exportToCSV = () => {
+        const items = selectedOrderIds.length > 0 
+            ? orders.filter(o => selectedOrderIds.includes(o.id))
+            : filtered;
+
+        const headers = [
+            'Order ID', 'Date', 'Customer', 'Email', 
+            'Items Purchased', 'Subtotal (€)', 'Tax/GST (€)', 
+            'Discount (€)', 'Net Revenue (€)', 'Grand Total (€)', 
+            'Status', 'Payment Method', 'Transaction ID', 
+            'Shipping Address', 'Admin Notes'
+        ];
+
+        const csvContent = [
+            headers.join(','),
+            ...items.map(o => {
+                const itemTitles = o.order_items?.map(i => `${i.product.title} (x${i.quantity})`).join(' | ') || '';
+                const netRevenue = (Number(o.total_amount) - Number(o.tax_amount || 0)).toFixed(2);
+                const addr = o.shipping_address ? `${o.shipping_address.address}, ${o.shipping_address.city}, ${o.shipping_address.country}` : 'N/A';
+                
+                return [
+                    `"${o.id}"`,
+                    `"${format(new Date(o.created_at), 'yyyy-MM-dd HH:mm:ss')}"`, // Quoted to prevent Excel formatting issues
+                    `"${o.customer?.display_name || ''}"`,
+                    `"${o.customer?.email || ''}"`,
+                    `"${itemTitles}"`,
+                    o.subtotal || o.total_amount,
+                    o.tax_amount || 0,
+                    o.discount_amount || 0,
+                    netRevenue,
+                    o.total_amount,
+                    `"${o.status.toUpperCase()}"`,
+                    `"${o.payment_method || 'SECURE'}"`,
+                    `"${o.payment_intent_id || 'N/A'}"`,
+                    `"${addr.replace(/"/g, '""')}"`,
+                    `"${(o.admin_notes || '').replace(/"/g, '""')}"`
+                ].join(',');
+            })
+        ].join('\n');
+
+        const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(blob);
+        link.setAttribute('download', `italostudy_detailed_orders_${format(new Date(), 'yyyyMMdd_HHmm')}.csv`);
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+    };
+
+    const generateMarketReport = () => {
+        // Daily aggregation for the last 30 days
+        const days = Array.from({ length: 30 }, (_, i) => {
+            const d = subDays(new Date(), i);
+            const dateStr = format(d, 'yyyy-MM-dd');
+            const dayOrders = orders.filter(o => format(new Date(o.created_at), 'yyyy-MM-dd') === dateStr);
+            
+            return {
+                date: dateStr,
+                count: dayOrders.length,
+                revenue: dayOrders.reduce((sum, o) => sum + Number(o.total_amount), 0),
+                tax: dayOrders.reduce((sum, o) => sum + Number(o.tax_amount || 0), 0),
+                net: dayOrders.reduce((sum, o) => sum + (Number(o.total_amount) - Number(o.tax_amount || 0)), 0)
+            };
+        }).reverse();
+
+        const headers = ['Date', 'Order Count', 'Gross Revenue (€)', 'Tax Collected (€)', 'Net Profit (€)'];
+        const csvContent = [
+            headers.join(','),
+            ...days.map(d => [
+                d.date,
+                d.count,
+                d.revenue.toFixed(2),
+                d.tax.toFixed(2),
+                d.net.toFixed(2)
+            ].join(','))
+        ].join('\n');
+
+        const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(blob);
+        link.setAttribute('download', `italostudy_market_report_${format(new Date(), 'yyyyMMdd')}.csv`);
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        
+        toast.success('Market report generated for the last 30 days!');
+    };
+
+    const generateInvoice = (order: Order) => {
+        const doc = new jsPDF();
+        
+        // Brand Header
+        doc.setFontSize(22);
+        doc.text('ITALOSTUDY', 20, 30);
+        doc.setFontSize(10);
+        doc.text('Educational Resources & Exam Prep', 20, 37);
+        
+        doc.setFontSize(14);
+        doc.text('INVOICE', 150, 30);
+        doc.setFontSize(9);
+        doc.text(`Order ID: #${order.id.split('-')[0].toUpperCase()}`, 150, 37);
+        doc.text(`Date: ${format(new Date(order.created_at), 'dd MMM yyyy')}`, 150, 42);
+
+        // Billing Info
+        doc.setFontSize(10);
+        doc.setFont('helvetica', 'bold');
+        doc.text('Bill To:', 20, 60);
+        doc.setFont('helvetica', 'normal');
+        doc.text(order.customer?.display_name || 'Valued Student', 20, 65);
+        doc.text(order.customer?.email || '', 20, 70);
+
+        if (order.shipping_address?.address) {
+            doc.text(order.shipping_address.address, 20, 75);
+            doc.text(`${order.shipping_address.city || ''}, ${order.shipping_address.country || ''}`, 20, 80);
+        }
+
+        // Table
+        const tableData = order.order_items?.map(item => [
+            item.product.title,
+            item.quantity,
+            `€${Number(item.unit_price).toFixed(2)}`,
+            `€${(item.quantity * item.unit_price).toFixed(2)}`
+        ]) || [];
+
+        autoTable(doc, {
+            startY: 95,
+            head: [['Description', 'Qty', 'Unit Price', 'Total']],
+            body: tableData,
+            theme: 'striped',
+            headStyles: { fillColor: [15, 23, 42], textColor: [255, 255, 255] }
+        });
+
+        const finalY = (doc as any).lastAutoTable.finalY + 10;
+        
+        // Summary
+        doc.text('Subtotal:', 140, finalY);
+        doc.text(`€${Number(order.subtotal || order.total_amount).toFixed(2)}`, 180, finalY, { align: 'right' });
+        
+        doc.text('Tax (GST):', 140, finalY + 7);
+        doc.text(`€${Number(order.tax_amount || 0).toFixed(2)}`, 180, finalY + 7, { align: 'right' });
+
+        if (order.discount_amount > 0) {
+            doc.text('Discount:', 140, finalY + 14);
+            doc.text(`-€${Number(order.discount_amount).toFixed(2)}`, 180, finalY + 14, { align: 'right' });
+        }
+
+        doc.setFont('helvetica', 'bold');
+        doc.setFontSize(12);
+        doc.text('Total Amount:', 140, finalY + 25);
+        doc.text(`€${Number(order.total_amount).toFixed(2)}`, 180, finalY + 25, { align: 'right' });
+
+        doc.save(`Invoice_${order.id.split('-')[0].toUpperCase()}.pdf`);
     };
 
     const filtered = orders.filter(o => {
         const q = searchQuery.toLowerCase();
         const matchSearch = !q ||
-            o.profiles?.display_name?.toLowerCase().includes(q) ||
-            o.profiles?.email?.toLowerCase().includes(q) ||
+            o.customer?.display_name?.toLowerCase().includes(q) ||
+            o.customer?.email?.toLowerCase().includes(q) ||
             o.id.toLowerCase().includes(q);
         const matchStatus = selectedStatus === 'all' || o.status === selectedStatus;
-        return matchSearch && matchStatus;
+        
+        // Advanced Filters
+        const orderDate = new Date(o.created_at);
+        const matchDate = (!dateRange.start || orderDate >= startOfDay(dateRange.start)) && 
+                          (!dateRange.end || orderDate <= endOfDay(dateRange.end));
+        
+        const matchPrice = o.total_amount >= priceRange.min && o.total_amount <= priceRange.max;
+
+        return matchSearch && matchStatus && matchDate && matchPrice;
+    });
+
+    // Analytics Prep
+    const analyticsData = Array.from({ length: 14 }, (_, i) => {
+        const d = subDays(new Date(), 13 - i);
+        const dateStr = format(d, 'MMM dd');
+        const dayOrders = orders.filter(o => format(new Date(o.created_at), 'MMM dd') === dateStr);
+        return {
+            name: dateStr,
+            revenue: dayOrders.reduce((sum, o) => sum + Number(o.total_amount), 0),
+            count: dayOrders.length
+        };
     });
 
     // Stats
@@ -174,34 +475,149 @@ export default function OrderManager() {
                 ))}
             </div>
 
-            {/* Filters */}
-            <div className="bg-white rounded-2xl border border-slate-100 p-4 flex flex-col md:flex-row gap-3">
-                <div className="relative flex-1">
-                    <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
-                    <input
-                        placeholder="Search by customer name, email or order ID..."
-                        className="w-full pl-11 pr-4 h-11 rounded-xl bg-slate-50 border border-slate-100 text-sm font-medium focus:outline-none focus:ring-2 focus:ring-[#0f172a] transition-all"
-                        value={searchQuery}
-                        onChange={e => setSearchQuery(e.target.value)}
-                    />
-                </div>
-                <div className="flex flex-wrap gap-1">
-                    {ALL_STATUSES.map(s => (
-                        <button
-                            key={s}
-                            onClick={() => setSelectedStatus(s)}
-                            className={cn(
-                                "px-3 py-2 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all",
-                                selectedStatus === s
-                                    ? "bg-[#0f172a] text-white"
-                                    : "bg-slate-50 text-slate-500 hover:bg-slate-100"
-                            )}
-                        >
-                            {s}
+            {/* Analytics Dashboard */}
+            {showAnalytics && (
+                <motion.div initial={{ height: 0, opacity: 0 }} animate={{ height: 'auto', opacity: 1 }} className="overflow-hidden">
+                    <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 bg-[#0f172a] rounded-[2.5rem] p-8 text-white shadow-2xl">
+                        <div className="lg:col-span-2 space-y-6">
+                            <div className="flex items-center justify-between">
+                                <div className="flex items-center gap-2">
+                                    <TrendingUp className="w-4 h-4 text-emerald-400" />
+                                    <h3 className="text-sm font-black uppercase tracking-widest">Revenue Performance (14 Days)</h3>
+                                </div>
+                                <div className="flex items-center gap-4 text-[10px] font-black uppercase tracking-widest text-slate-400">
+                                    <div className="flex items-center gap-1.5"><span className="w-2 h-2 rounded-full bg-indigo-500" /> Revenue</div>
+                                    <div className="flex items-center gap-1.5"><span className="w-2 h-2 rounded-full bg-emerald-500" /> Orders</div>
+                                </div>
+                            </div>
+                            <div className="h-64 w-full">
+                                <ResponsiveContainer width="100%" height="100%">
+                                    <AreaChart data={analyticsData}>
+                                        <defs>
+                                            <linearGradient id="colorRev" x1="0" y1="0" x2="0" y2="1">
+                                                <stop offset="5%" stopColor="#6366f1" stopOpacity={0.3}/>
+                                                <stop offset="95%" stopColor="#6366f1" stopOpacity={0}/>
+                                            </linearGradient>
+                                        </defs>
+                                        <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" vertical={false} />
+                                        <XAxis dataKey="name" stroke="#64748b" fontSize={10} tickLine={false} axisLine={false} />
+                                        <YAxis stroke="#64748b" fontSize={10} tickLine={false} axisLine={false} tickFormatter={(v) => `€${v}`} />
+                                        <RechartsTooltip 
+                                            contentStyle={{ backgroundColor: '#1e293b', border: 'none', borderRadius: '12px', fontSize: '10px', color: '#fff' }}
+                                            itemStyle={{ color: '#fff' }}
+                                        />
+                                        <Area type="monotone" dataKey="revenue" stroke="#6366f1" strokeWidth={3} fillOpacity={1} fill="url(#colorRev)" />
+                                    </AreaChart>
+                                </ResponsiveContainer>
+                            </div>
+                        </div>
+                        <div className="space-y-6 border-l border-slate-800 pl-8">
+                            <h3 className="text-sm font-black uppercase tracking-widest text-slate-400">Conversion Core</h3>
+                            <div className="space-y-4">
+                                {orders.slice(0, 3).map(o => (
+                                    <div key={o.id} className="flex items-center justify-between p-4 rounded-2xl bg-white/5 border border-white/5">
+                                        <div className="flex items-center gap-3">
+                                            <div className="w-8 h-8 rounded-full bg-indigo-500/20 flex items-center justify-center text-indigo-400 text-xs font-bold">
+                                                {o.customer?.display_name?.charAt(0) || 'U'}
+                                            </div>
+                                            <div>
+                                                <p className="text-xs font-bold truncate w-24">{o.customer?.display_name || 'Guest'}</p>
+                                                <p className="text-[9px] text-slate-500">{format(new Date(o.created_at), 'HH:mm')} Today</p>
+                                            </div>
+                                        </div>
+                                        <p className="text-xs font-black text-emerald-400">+€{o.total_amount}</p>
+                                    </div>
+                                ))}
+                                <button 
+                                    onClick={generateMarketReport}
+                                    className="w-full py-4 rounded-2xl bg-white text-[#0f172a] text-[10px] font-black uppercase tracking-widest flex items-center justify-center gap-2 hover:bg-slate-100 transition-all shadow-sm"
+                                >
+                                    Full Market Report <ArrowUpRight className="w-3.5 h-3.5" />
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </motion.div>
+            )}
+
+            {/* Filters & Actions */}
+            <div className="bg-white rounded-3xl border border-slate-100 p-6 flex flex-col gap-6 shadow-sm">
+                <div className="flex flex-col md:flex-row gap-4">
+                    <div className="relative flex-1">
+                        <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+                        <input
+                            placeholder="Filter by customer, email or ID..."
+                            className="w-full pl-11 pr-4 h-12 rounded-2xl bg-slate-50 border border-slate-100 text-sm font-medium focus:outline-none focus:ring-2 focus:ring-indigo-500 transition-all"
+                            value={searchQuery}
+                            onChange={e => setSearchQuery(e.target.value)}
+                        />
+                    </div>
+                    <div className="flex gap-2">
+                        <button onClick={() => setShowAnalytics(!showAnalytics)} className={cn("px-4 rounded-2xl border flex items-center gap-2 text-[10px] font-black uppercase tracking-widest transition-all", showAnalytics ? "bg-indigo-50 border-indigo-200 text-indigo-600" : "bg-white border-slate-100 text-slate-400")}>
+                            <BarChart3 className="w-3.5 h-3.5" /> {showAnalytics ? 'Hide Analytics' : 'Show Analytics'}
                         </button>
-                    ))}
+                        <button onClick={exportToCSV} className="px-4 rounded-2xl border border-slate-100 bg-white text-slate-600 flex items-center gap-2 text-[10px] font-black uppercase tracking-widest hover:bg-slate-50">
+                            <Download className="w-3.5 h-3.5" /> Export CSV
+                        </button>
+                    </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-4 pt-4 border-t border-slate-50">
+                    <div className="flex flex-wrap gap-1.5">
+                        {ALL_STATUSES.map(s => (
+                            <button
+                                key={s}
+                                onClick={() => setSelectedStatus(s)}
+                                className={cn(
+                                    "px-4 py-2 rounded-xl text-[9px] font-black uppercase tracking-widest transition-all border",
+                                    selectedStatus === s
+                                        ? "bg-[#0f172a] text-white border-[#0f172a] shadow-lg shadow-slate-200"
+                                        : "bg-white text-slate-400 border-slate-100 hover:border-slate-200"
+                                )}
+                            >
+                                {s}
+                            </button>
+                        ))}
+                    </div>
+
+                    <div className="flex items-center gap-4">
+                        <div className="flex items-center gap-2 px-4 py-2 rounded-xl bg-slate-50 border border-slate-100">
+                            <Calendar className="w-3.5 h-3.5 text-slate-400" />
+                            <select 
+                                className="bg-transparent text-[10px] font-black uppercase tracking-widest text-slate-600 focus:outline-none"
+                                onChange={(e) => {
+                                    const val = e.target.value;
+                                    if (val === '7') setDateRange({ start: subDays(new Date(), 7), end: new Date() });
+                                    if (val === '30') setDateRange({ start: subDays(new Date(), 30), end: new Date() });
+                                    if (val === 'all') setDateRange({ start: null, end: null });
+                                }}
+                            >
+                                <option value="30">Last 30 Days</option>
+                                <option value="7">Last 7 Days</option>
+                                <option value="all">All Time</option>
+                            </select>
+                        </div>
+                    </div>
                 </div>
             </div>
+
+            {/* Bulk Action Bar */}
+            <AnimatePresence>
+                {selectedOrderIds.length > 0 && (
+                    <motion.div initial={{ y: 50, opacity: 0 }} animate={{ y: 0, opacity: 1 }} exit={{ y: 50, opacity: 0 }}
+                        className="fixed bottom-10 left-1/2 -translate-x-1/2 z-[100] bg-[#0f172a] rounded-3xl p-3 flex items-center gap-6 shadow-2xl border border-white/10"
+                    >
+                        <div className="px-4 border-r border-white/10">
+                            <p className="text-[10px] font-black text-indigo-400 uppercase tracking-widest">{selectedOrderIds.length} Selected</p>
+                        </div>
+                        <div className="flex items-center gap-2">
+                            <button onClick={() => batchUpdateStatus('paid')} className="px-4 py-2 rounded-xl bg-white/5 text-white text-[9px] font-black uppercase tracking-widest hover:bg-white/10">Mark Paid</button>
+                            <button onClick={() => batchUpdateStatus('shipped')} className="px-4 py-2 rounded-xl bg-white/5 text-white text-[9px] font-black uppercase tracking-widest hover:bg-white/10">Mark Shipped</button>
+                            <button onClick={() => setSelectedOrderIds([])} className="p-2 text-slate-400 hover:text-white"><X className="w-4 h-4" /></button>
+                        </div>
+                    </motion.div>
+                )}
+            </AnimatePresence>
 
             {/* Orders Table */}
             <div className="bg-white rounded-2xl border border-slate-100 overflow-hidden">
@@ -209,12 +625,21 @@ export default function OrderManager() {
                     <table className="w-full text-left">
                         <thead className="bg-slate-50 text-[10px] font-black uppercase tracking-widest text-slate-400">
                             <tr>
+                                <th className="px-6 py-4">
+                                    <input type="checkbox" 
+                                        className="rounded border-slate-200 text-indigo-600 focus:ring-indigo-500"
+                                        checked={selectedOrderIds.length === filtered.length && filtered.length > 0}
+                                        onChange={(e) => {
+                                            if (e.target.checked) setSelectedOrderIds(filtered.map(o => o.id));
+                                            else setSelectedOrderIds([]);
+                                        }}
+                                    />
+                                </th>
                                 <th className="px-6 py-4">Order ID</th>
                                 <th className="px-6 py-4">Customer</th>
                                 <th className="px-6 py-4">Items</th>
                                 <th className="px-6 py-4">Total</th>
-                                <th className="px-6 py-4">Method</th>
-                                <th className="px-6 py-4">Status</th>
+                                <th className="px-6 py-4 text-center">Status</th>
                                 <th className="px-6 py-4">Date</th>
                                 <th className="px-6 py-4 text-right">Actions</th>
                             </tr>
@@ -235,18 +660,28 @@ export default function OrderManager() {
                                 const Icon = conf.icon;
                                 const hasPhysical = order.order_items?.some(i => i.product?.type === 'physical');
                                 return (
-                                    <tr key={order.id} className="hover:bg-slate-50/50 transition-colors group">
-                                        <td className="px-6 py-4 text-xs font-black text-slate-400 font-mono">
+                                    <tr key={order.id} className={cn("hover:bg-slate-50/50 transition-colors group", selectedOrderIds.includes(order.id) && "bg-indigo-50/30")}>
+                                        <td className="px-6 py-4">
+                                            <input type="checkbox" 
+                                                className="rounded border-slate-200 text-indigo-600 focus:ring-indigo-500"
+                                                checked={selectedOrderIds.includes(order.id)}
+                                                onChange={(e) => {
+                                                    if (e.target.checked) setSelectedOrderIds([...selectedOrderIds, order.id]);
+                                                    else setSelectedOrderIds(selectedOrderIds.filter(id => id !== order.id));
+                                                }}
+                                            />
+                                        </td>
+                                        <td className="px-6 py-4 text-[11px] font-black text-slate-400 font-mono">
                                             #{order.id.split('-')[0].toUpperCase()}
                                         </td>
                                         <td className="px-6 py-4">
                                             <div className="flex items-center gap-3">
                                                 <div className="w-8 h-8 rounded-xl bg-slate-100 flex items-center justify-center text-slate-500 font-bold text-xs uppercase shrink-0">
-                                                    {order.profiles?.display_name?.charAt(0) || 'U'}
+                                                    {order.customer?.display_name?.charAt(0) || 'U'}
                                                 </div>
                                                 <div>
-                                                    <p className="text-sm font-black text-slate-900 leading-none">{order.profiles?.display_name || '—'}</p>
-                                                    <p className="text-[10px] text-slate-400 font-medium mt-0.5">{order.profiles?.email || '—'}</p>
+                                                    <p className="text-sm font-black text-slate-900 leading-none">{order.customer?.display_name || '—'}</p>
+                                                    <p className="text-[10px] text-slate-400 font-medium mt-0.5">{order.customer?.email || '—'}</p>
                                                 </div>
                                             </div>
                                         </td>
@@ -263,20 +698,16 @@ export default function OrderManager() {
                                                 ))}
                                                 {(order.order_items?.length || 0) > 2 && (
                                                     <span className="px-1.5 py-0.5 rounded text-[9px] font-black bg-slate-100 text-slate-500">
-                                                        +{(order.order_items?.length || 0) - 2} more
+                                                        +{(order.order_items?.length || 0) - 2}
                                                     </span>
                                                 )}
                                             </div>
                                         </td>
-                                        <td className="px-6 py-4 text-sm font-black text-[#0f172a]">
-                                            €{Number(order.total_amount).toFixed(2)}
-                                        </td>
                                         <td className="px-6 py-4">
-                                            <span className="text-[10px] font-black uppercase tracking-widest text-slate-400">
-                                                {order.payment_method || 'SECURE'}
-                                            </span>
+                                            <p className="text-sm font-black text-[#0f172a]">€{Number(order.total_amount).toFixed(2)}</p>
+                                            <p className="text-[9px] font-bold text-slate-400 uppercase tracking-widest">{order.payment_method || 'SECURE'}</p>
                                         </td>
-                                        <td className="px-6 py-4">
+                                        <td className="px-6 py-4 flex justify-center">
                                             <span className={cn("flex items-center gap-1.5 w-fit px-2.5 py-1 rounded-full text-[10px] font-black uppercase tracking-widest border", conf.bg, conf.color)}>
                                                 <Icon className="w-3 h-3" /> {conf.label}
                                             </span>
@@ -286,6 +717,10 @@ export default function OrderManager() {
                                         </td>
                                         <td className="px-6 py-4">
                                             <div className="flex items-center justify-end gap-2">
+                                                <button onClick={() => generateInvoice(order)} title="Download Invoice"
+                                                    className="h-8 w-8 rounded-lg flex items-center justify-center text-slate-400 hover:bg-slate-100 transition-all">
+                                                    <FileDown className="w-4 h-4" />
+                                                </button>
                                                 <button onClick={() => openOrder(order)}
                                                     className="h-8 w-8 rounded-lg flex items-center justify-center bg-slate-50 text-slate-400 hover:bg-[#0f172a] hover:text-white transition-all">
                                                     <Eye className="w-4 h-4" />
@@ -322,16 +757,21 @@ export default function OrderManager() {
                             </div>
 
                             <div className="flex-1 overflow-y-auto p-6 space-y-8">
-                                {/* Financial Breakdown */}
+                                {/* ── Financial Breakdown ── */}
                                 <div className="bg-[#0f172a] rounded-3xl p-6 text-white space-y-4">
-                                    <p className="text-[10px] font-black uppercase tracking-[0.2em] text-slate-400">Financial Breakdown</p>
+                                    <div className="flex items-center justify-between">
+                                        <p className="text-[10px] font-black uppercase tracking-[0.2em] text-slate-400">Order Totals</p>
+                                        <button onClick={() => generateInvoice(selectedOrder)} className="flex items-center gap-1 text-[9px] font-black text-indigo-400 uppercase tracking-widest hover:text-white transition-colors">
+                                            <FileText className="w-3 h-3" /> PDF Invoice
+                                        </button>
+                                    </div>
                                     <div className="space-y-2">
                                         <div className="flex justify-between text-xs font-semibold text-slate-400">
                                             <span>Subtotal</span>
                                             <span className="text-white">&euro;{(selectedOrder.subtotal || selectedOrder.total_amount).toFixed(2)}</span>
                                         </div>
                                         <div className="flex justify-between text-xs font-semibold text-slate-400">
-                                            <span>Total GST (Tax)</span>
+                                            <span>Tax (GST)</span>
                                             <span className="text-white">&euro;{(selectedOrder.tax_amount || 0).toFixed(2)}</span>
                                         </div>
                                         {selectedOrder.discount_amount > 0 && (
@@ -340,120 +780,143 @@ export default function OrderManager() {
                                                 <span>- &euro;{selectedOrder.discount_amount.toFixed(2)}</span>
                                             </div>
                                         )}
+                                        <div className="flex justify-between text-xs font-bold text-emerald-400 pt-2 border-t border-white/5">
+                                            <span>Net Revenue</span>
+                                            <span>&euro;{(Number(selectedOrder.total_amount) - Number(selectedOrder.tax_amount || 0)).toFixed(2)}</span>
+                                        </div>
                                         <div className="border-t border-white/10 pt-3 mt-3 flex justify-between items-center">
                                             <div className="flex flex-col">
                                                 <span className="font-black text-[11px] uppercase tracking-widest text-slate-400">Grand Total</span>
-                                                <span className="text-[9px] font-bold text-indigo-400 uppercase tracking-[0.1em] mt-1">{selectedOrder.payment_method || 'SECURE GATEWAY'}</span>
+                                                <span className="text-[9px] font-bold text-indigo-400 uppercase tracking-[0.1em] mt-1">
+                                                    {selectedOrder.payment_method || 'SECURE GATEWAY'} 
+                                                    {selectedOrder.payment_intent_id && ` (${selectedOrder.payment_intent_id.slice(0, 8)}...)`}
+                                                </span>
                                             </div>
                                             <span className="text-2xl font-black">&euro;{selectedOrder.total_amount.toFixed(2)}</span>
                                         </div>
                                     </div>
                                 </div>
 
-                                {/* Shipping address (if physical) */}
+                                {/* ── Customer Health & History ── */}
+                                <div className="space-y-4">
+                                    <p className="text-[10px] font-black uppercase tracking-widest text-slate-400 flex items-center gap-2"><User className="w-3.5 h-3.5" /> Customer Snapshot</p>
+                                    <div className="grid grid-cols-2 gap-3">
+                                        <div className="bg-slate-50 p-4 rounded-2xl border border-slate-100">
+                                            <p className="text-[9px] font-black text-slate-400 uppercase tracking-widest">Lifetime Orders</p>
+                                            <p className="text-xl font-black text-[#0f172a]">{customerHistory.count}</p>
+                                        </div>
+                                        <div className="bg-slate-50 p-4 rounded-2xl border border-slate-100">
+                                            <p className="text-[9px] font-black text-slate-400 uppercase tracking-widest">Lifetime Value</p>
+                                            <p className="text-xl font-black text-[#0f172a]">€{customerHistory.total.toFixed(2)}</p>
+                                        </div>
+                                    </div>
+                                </div>
+
+                                {/* ── Shipping address ── */}
                                 {selectedOrder.shipping_address && Object.keys(selectedOrder.shipping_address).length > 0 && (
                                     <div className="space-y-2">
-                                        <p className="text-[10px] font-black uppercase tracking-widest text-slate-400">Shipping Address</p>
-                                        <div className="bg-slate-50 rounded-xl p-4 text-sm text-slate-600 space-y-0.5">
-                                            <p className="font-bold">{selectedOrder.shipping_address.name}</p>
-                                            <p>{selectedOrder.shipping_address.address}</p>
-                                            <p>{selectedOrder.shipping_address.city}, {selectedOrder.shipping_address.country}</p>
-                                            <p>{selectedOrder.shipping_address.phone}</p>
+                                        <p className="text-[10px] font-black uppercase tracking-widest text-slate-400 flex items-center gap-2"><Truck className="w-3.5 h-3.5" /> Logistics Hub</p>
+                                        <div className="bg-slate-50 rounded-2xl p-5 border border-slate-100 text-sm text-slate-600 space-y-0.5">
+                                            <p className="font-black text-slate-900 mb-1">{selectedOrder.shipping_address.name}</p>
+                                            <p className="text-xs font-medium">{selectedOrder.shipping_address.address}</p>
+                                            <p className="text-xs font-medium">{selectedOrder.shipping_address.city}, {selectedOrder.shipping_address.country}</p>
+                                            <p className="text-xs font-bold text-slate-400 mt-2">{selectedOrder.shipping_address.phone}</p>
                                         </div>
                                     </div>
                                 )}
 
-                                {/* ── Update Status ── */}
-                                <div className="space-y-2">
-                                    <p className="text-[10px] font-black uppercase tracking-widest text-slate-400">Update Status</p>
-                                    <div className="grid grid-cols-3 gap-2">
-                                        {Object.entries(statusConfig).map(([key, conf]) => {
-                                            const Icon = conf.icon;
-                                            return (
-                                                <button
-                                                    key={key}
-                                                    onClick={() => setEditStatus(key)}
-                                                    className={cn(
-                                                        "flex items-center gap-1.5 px-3 py-2.5 rounded-xl text-[10px] font-black uppercase tracking-widest border transition-all",
-                                                        editStatus === key ? `${conf.bg} ${conf.color} border-current` : "bg-slate-50 text-slate-400 border-transparent hover:bg-slate-100"
+                                {/* ── Order Timeline (Audit Logs) ── */}
+                                <div className="space-y-4">
+                                    <p className="text-[10px] font-black uppercase tracking-widest text-slate-400 flex items-center gap-2"><History className="w-3.5 h-3.5" /> Audit Trail</p>
+                                    <div className="space-y-6 relative before:absolute before:left-3 before:top-2 before:bottom-2 before:w-px before:bg-slate-100">
+                                        {orderLogs.length === 0 ? (
+                                            <p className="text-[10px] text-slate-400 italic pl-8">No audit logs found for this order.</p>
+                                        ) : orderLogs.map((log) => (
+                                            <div key={log.id} className="relative pl-8">
+                                                <div className="absolute left-1.5 top-1.5 w-3 h-3 rounded-full bg-white border-2 border-indigo-500 z-10" />
+                                                <div>
+                                                    <div className="flex items-center gap-2">
+                                                        <p className="text-[10px] font-black text-slate-900 uppercase tracking-widest">{log.action.replace('_', ' ')}</p>
+                                                        <span className="text-[9px] text-slate-400 font-bold">{format(new Date(log.created_at), 'dd MMM, HH:mm')}</span>
+                                                    </div>
+                                                    <p className="text-[10px] text-slate-500 font-medium mt-1">
+                                                        {log.previous_state && <><span className="text-rose-500">{log.previous_state}</span> → </>}
+                                                        <span className="text-emerald-500">{log.new_state}</span>
+                                                    </p>
+                                                    {log.profiles?.display_name && (
+                                                        <p className="text-[9px] text-slate-400 mt-0.5 font-bold">by {log.profiles.display_name}</p>
                                                     )}
-                                                >
-                                                    <Icon className="w-3 h-3" /> {conf.label}
-                                                </button>
-                                            );
-                                        })}
+                                                </div>
+                                            </div>
+                                        ))}
                                     </div>
                                 </div>
 
-                                {/* ── Tracking ── (only if physical) */}
-                                {selectedOrder.order_items?.some(i => i.product?.type === 'physical') && (
+                                {/* ── Manage Order (Status/Tracking) ── */}
+                                <div className="space-y-6 pt-4 border-t border-slate-50">
                                     <div className="space-y-3">
-                                        <p className="text-[10px] font-black uppercase tracking-widest text-slate-400">Tracking Information</p>
-                                        <input
-                                            placeholder="Tracking number (e.g. IT123456789)"
-                                            value={editTracking}
-                                            onChange={e => setEditTracking(e.target.value)}
-                                            className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm font-medium focus:outline-none focus:ring-2 focus:ring-[#0f172a]"
-                                        />
-                                        <input
-                                            placeholder="Tracking URL (e.g. https://track.dhl.com/...)"
-                                            value={editTrackingUrl}
-                                            onChange={e => setEditTrackingUrl(e.target.value)}
-                                            className="w-full h-11 px-4 rounded-xl border border-slate-200 text-sm font-medium focus:outline-none focus:ring-2 focus:ring-[#0f172a]"
-                                        />
-                                        {editTrackingUrl && (
-                                            <a href={editTrackingUrl} target="_blank" rel="noopener noreferrer"
-                                                className="flex items-center gap-2 text-[10px] font-black text-blue-600 uppercase tracking-widest hover:text-blue-800">
-                                                <ExternalLink className="w-3 h-3" /> Test tracking link
-                                            </a>
-                                        )}
+                                        <p className="text-[10px] font-black uppercase tracking-widest text-slate-400">Update Status</p>
+                                        <div className="grid grid-cols-3 gap-2">
+                                            {Object.entries(statusConfig).map(([key, conf]) => {
+                                                const Icon = conf.icon;
+                                                return (
+                                                    <button
+                                                        key={key}
+                                                        onClick={() => setEditStatus(key)}
+                                                        className={cn(
+                                                            "flex items-center justify-center gap-2 px-3 py-3 rounded-2xl text-[9px] font-black uppercase tracking-widest border transition-all",
+                                                            editStatus === key ? `${conf.bg} ${conf.color} border-current shadow-lg shadow-slate-100` : "bg-slate-50 text-slate-400 border-transparent hover:bg-slate-100"
+                                                        )}
+                                                    >
+                                                        <Icon className="w-3 h-3" /> {conf.label}
+                                                    </button>
+                                                );
+                                            })}
+                                        </div>
                                     </div>
-                                )}
 
-                                {/* ── Admin Notes ── */}
-                                <div className="space-y-2">
-                                    <p className="text-[10px] font-black uppercase tracking-widest text-slate-400">Note to Customer (visible in My Orders)</p>
-                                    <textarea
-                                        placeholder="e.g. 'Your book has been dispatched via DHL Express.'"
-                                        value={editNotes}
-                                        onChange={e => setEditNotes(e.target.value)}
-                                        rows={3}
-                                        className="w-full px-4 py-3 rounded-xl border border-slate-200 text-sm font-medium resize-none focus:outline-none focus:ring-2 focus:ring-[#0f172a]"
-                                    />
+                                    {selectedOrder.order_items?.some(i => i.product?.type === 'physical') && (
+                                        <div className="space-y-3">
+                                            <p className="text-[10px] font-black uppercase tracking-widest text-slate-400">Tracking Information</p>
+                                            <input
+                                                placeholder="Tracking number (e.g. IT123456789)"
+                                                value={editTracking}
+                                                onChange={e => setEditTracking(e.target.value)}
+                                                className="w-full h-12 px-4 rounded-2xl border border-slate-100 bg-slate-50 text-sm font-medium focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                                            />
+                                            <input
+                                                placeholder="Tracking URL (Carrier tracking link)"
+                                                value={editTrackingUrl}
+                                                onChange={e => setEditTrackingUrl(e.target.value)}
+                                                className="w-full h-12 px-4 rounded-2xl border border-slate-100 bg-slate-50 text-sm font-medium focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                                            />
+                                        </div>
+                                    )}
+
+                                    <div className="space-y-3">
+                                        <p className="text-[10px] font-black uppercase tracking-widest text-slate-400">Internal Admin Notes</p>
+                                        <textarea
+                                            placeholder="Write something about this order..."
+                                            value={editNotes}
+                                            onChange={e => setEditNotes(e.target.value)}
+                                            rows={3}
+                                            className="w-full px-4 py-4 rounded-2xl border border-slate-100 bg-slate-50 text-sm font-medium resize-none focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                                        />
+                                    </div>
                                 </div>
-
-                                {/* ── Danger zone ── */}
-                                {editStatus !== 'cancelled' && editStatus !== 'refunded' && (
-                                    <div className="border border-rose-100 bg-rose-50/50 rounded-xl p-4 space-y-2">
-                                        <div className="flex items-center gap-2">
-                                            <AlertTriangle className="w-4 h-4 text-rose-400" />
-                                            <p className="text-[10px] font-black uppercase tracking-widest text-rose-400">Danger Zone</p>
-                                        </div>
-                                        <div className="flex gap-2">
-                                            <button onClick={() => setEditStatus('cancelled')}
-                                                className="flex-1 h-9 rounded-xl bg-rose-500 text-white text-[10px] font-black uppercase tracking-widest hover:bg-rose-600 transition-colors flex items-center justify-center gap-1.5">
-                                                <XCircle className="w-3.5 h-3.5" /> Cancel Order
-                                            </button>
-                                            <button onClick={() => setEditStatus('refunded')}
-                                                className="flex-1 h-9 rounded-xl bg-slate-600 text-white text-[10px] font-black uppercase tracking-widest hover:bg-slate-700 transition-colors flex items-center justify-center gap-1.5">
-                                                <RefreshCw className="w-3.5 h-3.5" /> Mark Refunded
-                                            </button>
-                                        </div>
-                                    </div>
-                                )}
                             </div>
 
                             {/* Save button */}
-                            <div className="p-6 border-t border-slate-100 shrink-0">
+                            <div className="p-8 border-t border-slate-50 shrink-0 bg-white">
                                 <button
                                     onClick={saveOrder}
                                     disabled={isUpdating}
                                     className={cn(
-                                        "w-full h-12 rounded-xl font-black uppercase text-xs tracking-widest flex items-center justify-center gap-2 transition-all",
-                                        isUpdating ? "bg-slate-200 text-slate-400 cursor-not-allowed" : "bg-[#0f172a] hover:bg-slate-800 text-white"
+                                        "w-full h-14 rounded-2xl font-black uppercase text-[11px] tracking-widest flex items-center justify-center gap-2 transition-all shadow-xl",
+                                        isUpdating ? "bg-slate-200 text-slate-400 cursor-not-allowed" : "bg-[#0f172a] hover:bg-indigo-600 text-white shadow-indigo-500/20"
                                     )}
                                 >
-                                    {isUpdating ? <><Loader2 className="w-4 h-4 animate-spin" /> Saving...</> : <><Check className="w-4 h-4" /> Save Changes</>}
+                                    {isUpdating ? <><Loader2 className="w-4 h-4 animate-spin" /> Saving Changes...</> : <><CheckCircle2 className="w-4 h-4" /> Finalize Order Update</>}
                                 </button>
                             </div>
                         </motion.div>
