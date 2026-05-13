@@ -8,57 +8,62 @@ const corsHeaders = {
 }
 
 serve(async (req: Request) => {
-    // Handle CORS preflight
     if (req.method === 'OPTIONS') {
         return new Response('ok', { headers: corsHeaders })
     }
 
     try {
-        // Check for Environment Variables
         const key_id = Deno.env.get('RAZORPAY_KEY_ID')
         const key_secret = Deno.env.get('RAZORPAY_KEY_SECRET')
 
         if (!key_id || !key_secret) {
-            throw new Error("Razorpay keys not set in Supabase secrets.")
+            console.error("Razorpay secrets missing:", { key_id: !!key_id, key_secret: !!key_secret });
+            return new Response(JSON.stringify({
+                error: 'Razorpay is not configured yet. Please set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in Supabase Edge Function Secrets, then redeploy this function.'
+            }), {
+                status: 503,
+                headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+            })
         }
 
         const { transactionId, gatewayPlanId } = await req.json()
 
         if (!gatewayPlanId) {
-            throw new Error("Gateway Plan ID is required for subscriptions.");
+            return new Response(JSON.stringify({
+                error: 'Razorpay Plan ID is not configured for this billing cycle. Please add a razorpayId to your plan cycles in the Admin pricing config.'
+            }), {
+                status: 400,
+                headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+            })
         }
 
-        const instance = new Razorpay({
-            key_id: key_id,
-            key_secret: key_secret,
-        })
+        const instance = new Razorpay({ key_id, key_secret })
 
-        // Create a Subscription
         const options = {
             plan_id: gatewayPlanId,
             customer_notify: 1,
-            total_count: 120, 
-            notes: {
-                transaction_id: transactionId
-            }
+            total_count: 120,
+            notes: { transaction_id: transactionId }
         };
 
-        console.log("Initiating Razorpay Subscription for Plan:", gatewayPlanId);
+        console.log("Creating Razorpay Subscription for Plan:", gatewayPlanId);
         const subscription = await instance.subscriptions.create(options);
 
         return new Response(JSON.stringify({
             subscription_id: subscription.id,
             short_url: subscription.short_url,
-            raw_subscription: subscription
         }), {
             headers: { ...corsHeaders, 'Content-Type': 'application/json' },
             status: 200,
         })
     } catch (error: any) {
-        console.error("Error creating Razorpay subscription:", error);
-        return new Response(JSON.stringify({ error: error.message }), {
+        console.error("Razorpay subscription error:", error?.description || error?.message || error);
+        return new Response(JSON.stringify({
+            error: error?.description || error?.message || 'Failed to create Razorpay subscription'
+        }), {
             status: 500,
             headers: { ...corsHeaders, 'Content-Type': 'application/json' },
         })
     }
 })
+

@@ -86,6 +86,51 @@ serve(async (req: Request) => {
             'subscription.succeeded',
         ]);
 
+        const CANCEL_TYPES = new Set([
+            'subscription.cancelled',
+            'subscription.terminated',
+            'subscription.expired',
+            'subscription.failed',
+        ]);
+
+        // ── Handle cancellation events ────────────────────────────────────────────
+        if (CANCEL_TYPES.has(event.type) || event.data?.status === 'cancelled' || event.data?.status === 'terminated') {
+            console.log('Cancellation event received:', event.type);
+
+            const data = event.data || {};
+            const subscriptionId = data.subscription_id || data.id;
+
+            if (subscriptionId) {
+                // Find user by provider_subscription_id
+                const { data: profile } = await supabaseAdmin
+                    .from('profiles')
+                    .select('id')
+                    .eq('provider_subscription_id', subscriptionId)
+                    .single();
+
+                if (profile) {
+                    await supabaseAdmin
+                        .from('profiles')
+                        .update({
+                            selected_plan: 'explorer',
+                            subscription_tier: 'initiate',
+                            subscription_expiry_date: null,
+                            provider_subscription_id: null,
+                            updated_at: new Date().toISOString(),
+                        })
+                        .eq('id', profile.id);
+
+                    console.log(`✅ User ${profile.id} downgraded to explorer on cancellation event.`);
+                } else {
+                    console.warn('No profile found for subscription_id:', subscriptionId);
+                }
+            }
+
+            return new Response(JSON.stringify({ received: true, action: 'cancelled' }), {
+                headers: { 'Content-Type': 'application/json' }, status: 200
+            });
+        }
+
         const isSuccessEvent =
             SUCCESS_TYPES.has(event.type) ||
             event.data?.status === 'succeeded' ||
