@@ -17,3 +17,6 @@ verify_jwt = false
 
 [functions.dodo-webhook]
 verify_jwt = false
+
+[functions.scrape-cent-slots]
+verify_jwt = false
