@@ -5,27 +5,28 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { useToast } from '@/hooks/use-toast';
 import {
+    AlignLeft,
     Image as ImageIcon,
     Plus,
     Trash2,
-    GripVertical,
     LayoutGrid,
     Rows,
+    GripVertical,
     ChevronUp,
     ChevronDown,
     Monitor,
+    Smartphone,
+    Upload,
     Edit2,
-    Check,
     X,
     Eye,
     EyeOff,
     Loader2,
     Link as LinkIcon,
-    Tag,
-    AlignLeft
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { cn } from '@/lib/utils';
+import { uploadToCloudinary } from '@/lib/cloudinary';
 
 interface Banner {
     id: string;
@@ -69,6 +70,7 @@ export default function LayoutManager() {
         title: '', subtitle: '', image_url: '', mobile_image_url: '', link_url: '', badge_text: ''
     });
     const [editingBannerId, setEditingBannerId] = useState<string | null>(null);
+    const [uploadingSlot, setUploadingSlot] = useState<'desktop' | 'mobile' | null>(null);
 
     // Section form
     const [sectionForm, setSectionForm] = useState({
@@ -96,23 +98,55 @@ export default function LayoutManager() {
     };
 
     // ─── BANNER CRUD ────────────────────────────────────────
+    const handleBannerUpload = async (
+        e: React.ChangeEvent<HTMLInputElement>,
+        slot: 'desktop' | 'mobile'
+    ) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        setUploadingSlot(slot);
+        try {
+            const folder = slot === 'desktop' ? 'store/banners/desktop' : 'store/banners/mobile';
+            const { secure_url } = await uploadToCloudinary(file, folder);
+            setBannerForm(prev => ({
+                ...prev,
+                [slot === 'desktop' ? 'image_url' : 'mobile_image_url']: secure_url,
+            }));
+            toast({
+                title: slot === 'desktop' ? 'Desktop banner uploaded' : 'Mobile banner uploaded',
+            });
+        } catch (err: any) {
+            toast({ title: 'Upload failed', description: err.message, variant: 'destructive' });
+        } finally {
+            setUploadingSlot(null);
+            e.target.value = '';
+        }
+    };
+
     const saveBanner = async () => {
-        if (!bannerForm.image_url) {
-            toast({ title: 'Image URL is required', variant: 'destructive' });
+        if (!bannerForm.image_url.trim()) {
+            toast({ title: 'Desktop image URL or upload is required', variant: 'destructive' });
             return;
         }
         setIsSubmitting(true);
         const payload = {
-            ...bannerForm,
-            display_order: banners.length
+            title: bannerForm.title.trim() || null,
+            subtitle: bannerForm.subtitle.trim() || null,
+            image_url: bannerForm.image_url.trim(),
+            mobile_image_url: bannerForm.mobile_image_url.trim() || null,
+            link_url: bannerForm.link_url.trim() || null,
+            badge_text: bannerForm.badge_text.trim() || null,
+            ...(editingBannerId ? {} : { display_order: banners.length }),
         };
         try {
             if (editingBannerId) {
-                await (supabase.from('store_banners' as any) as any).update(payload).eq('id', editingBannerId);
-                toast({ title: 'Banner updated' });
+                const { error } = await (supabase.from('store_banners' as any) as any).update(payload).eq('id', editingBannerId);
+                if (error) throw error;
+                toast({ title: 'Slider banner updated' });
             } else {
-                await (supabase.from('store_banners' as any) as any).insert([payload]);
-                toast({ title: 'Banner added' });
+                const { error } = await (supabase.from('store_banners' as any) as any).insert([payload]);
+                if (error) throw error;
+                toast({ title: 'Slider banner added' });
             }
             setBannerForm({ title: '', subtitle: '', image_url: '', mobile_image_url: '', link_url: '', badge_text: '' });
             setEditingBannerId(null);
@@ -234,71 +268,110 @@ export default function LayoutManager() {
             {activeTab === 'banners' && (
                 <div className="grid lg:grid-cols-5 gap-8 items-start">
                     {/* Form */}
-                    <div className="lg:col-span-2 bg-white dark:bg-slate-900 p-8 rounded-[2.5rem] border border-slate-100 dark:border-slate-800 space-y-5 sticky top-8">
+                    <div className="lg:col-span-2 bg-white dark:bg-slate-900 p-7 rounded-[2.5rem] border border-slate-100 dark:border-slate-800 space-y-5 sticky top-8">
                         <h3 className="text-lg font-black text-slate-900 dark:text-white tracking-tight">
-                            {editingBannerId ? 'Edit Banner' : 'Add New Banner'}
+                            {editingBannerId ? 'Edit Slider Banner' : 'Add Slider Banner'}
                         </h3>
 
-                        <div className="space-y-2">
-                            <Label className="text-[10px] font-black uppercase tracking-widest text-slate-400 flex items-center justify-between">
-                                <span>Desktop Image URL *</span>
-                                <span className="text-[9px] text-indigo-500 font-bold">Best: 1920x600px</span>
+                        {/* Desktop Size Image */}
+                        <div className="space-y-2 p-4 rounded-2xl bg-slate-50/80 border border-slate-100">
+                            <Label className="text-[10px] font-black uppercase tracking-widest text-slate-500 flex items-center justify-between">
+                                <span className="flex items-center gap-1.5"><Monitor className="w-3.5 h-3.5 text-indigo-600" /> Desktop Slider Image *</span>
+                                <span className="text-[9px] text-indigo-600 font-bold">1920 × 620 px</span>
                             </Label>
-                            <Input
-                                value={bannerForm.image_url}
-                                onChange={e => setBannerForm({ ...bannerForm, image_url: e.target.value })}
-                                placeholder="https://ik.imagekit.io/..."
-                                className="h-11 rounded-2xl bg-slate-50 border-slate-100"
-                            />
+                            <div className="flex gap-2">
+                                <Input
+                                    value={bannerForm.image_url}
+                                    onChange={e => setBannerForm({ ...bannerForm, image_url: e.target.value })}
+                                    placeholder="https://... or upload ->"
+                                    className="h-10 rounded-xl bg-white border-slate-200 text-xs flex-1"
+                                />
+                                <label className="h-10 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-black uppercase tracking-wider flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors">
+                                    {uploadingSlot === 'desktop' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
+                                    <span>Upload</span>
+                                    <input type="file" accept="image/*" className="hidden" onChange={e => handleBannerUpload(e, 'desktop')} />
+                                </label>
+                            </div>
                             {bannerForm.image_url && (
-                                <div className="w-full aspect-[3/1] rounded-2xl overflow-hidden border border-slate-100 mt-2 bg-slate-50">
-                                    <img src={bannerForm.image_url} alt="preview" className="w-full h-full object-cover" />
+                                <div className="w-full aspect-[16/5] rounded-xl overflow-hidden border border-slate-200 mt-2 bg-white">
+                                    <img src={bannerForm.image_url} alt="Desktop preview" className="w-full h-full object-cover" />
                                 </div>
                             )}
                         </div>
 
+                        {/* Mobile Size Image */}
+                        <div className="space-y-2 p-4 rounded-2xl bg-purple-50/40 border border-purple-100/80">
+                            <Label className="text-[10px] font-black uppercase tracking-widest text-slate-500 flex items-center justify-between">
+                                <span className="flex items-center gap-1.5"><Smartphone className="w-3.5 h-3.5 text-purple-600" /> Mobile Slider Image</span>
+                                <span className="text-[9px] text-purple-600 font-bold">1080 × 720 or 1080 × 1080 px</span>
+                            </Label>
+                            <div className="flex gap-2">
+                                <Input
+                                    value={bannerForm.mobile_image_url}
+                                    onChange={e => setBannerForm({ ...bannerForm, mobile_image_url: e.target.value })}
+                                    placeholder="https://... (optional, auto-shown on mobile)"
+                                    className="h-10 rounded-xl bg-white border-purple-100 text-xs flex-1"
+                                />
+                                <label className="h-10 px-3 rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-[10px] font-black uppercase tracking-wider flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors">
+                                    {uploadingSlot === 'mobile' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
+                                    <span>Upload</span>
+                                    <input type="file" accept="image/*" className="hidden" onChange={e => handleBannerUpload(e, 'mobile')} />
+                                </label>
+                            </div>
+                            <p className="text-[10px] text-slate-500 font-medium">
+                                Shown on mobile phones (&lt; 768px) for crisp responsive framing.
+                            </p>
+                            {bannerForm.mobile_image_url && (
+                                <div className="w-36 aspect-[4/3] rounded-xl overflow-hidden border border-purple-200 mt-2 bg-white shadow-sm">
+                                    <img src={bannerForm.mobile_image_url} alt="Mobile preview" className="w-full h-full object-cover" />
+                                </div>
+                            )}
+                        </div>
+
+                        {/* Click Redirect URL */}
                         <div className="space-y-2">
-                            <Label className="text-[10px] font-black uppercase tracking-widest text-slate-400 flex items-center justify-between">
-                                <span>Mobile Image URL (Optional)</span>
-                                <span className="text-[9px] text-indigo-500 font-bold">Best: 800x120px</span>
+                            <Label className="text-[10px] font-black uppercase tracking-widest text-slate-500 flex items-center gap-1.5">
+                                <LinkIcon className="w-3.5 h-3.5 text-indigo-600" /> Click Redirect Link
                             </Label>
                             <Input
-                                value={bannerForm.mobile_image_url}
-                                onChange={e => setBannerForm({ ...bannerForm, mobile_image_url: e.target.value })}
-                                placeholder="https://ik.imagekit.io/..."
-                                className="h-11 rounded-2xl bg-slate-50 border-slate-100"
+                                value={bannerForm.link_url}
+                                onChange={e => setBannerForm({ ...bannerForm, link_url: e.target.value })}
+                                placeholder="/your-product-slug or https://..."
+                                className="h-11 rounded-2xl bg-slate-50 border-slate-200 text-xs"
                             />
-                            <p className="text-[10px] text-slate-400 font-medium px-1">💡 For a premium feel, use a slim banner that complements the text overlay.</p>
-                            {bannerForm.mobile_image_url && (
-                                <div className="w-full h-12 rounded-lg overflow-hidden border border-slate-100 mt-2 bg-slate-50">
-                                    <img src={bannerForm.mobile_image_url} alt="mobile preview" className="w-full h-full object-cover" />
-                                </div>
-                            )}
+                            <div className="flex flex-wrap gap-1.5 pt-0.5">
+                                {[
+                                    { label: 'All Products', path: '/products' },
+                                    { label: 'My Orders', path: '/orders' },
+                                ].map(q => (
+                                    <button
+                                        key={q.path}
+                                        type="button"
+                                        onClick={() => setBannerForm(prev => ({ ...prev, link_url: q.path }))}
+                                        className="px-2 py-0.5 rounded-md bg-slate-100 hover:bg-indigo-50 text-[10px] font-bold text-slate-600 hover:text-indigo-600 transition-colors"
+                                    >
+                                        + {q.label} ({q.path})
+                                    </button>
+                                ))}
+                            </div>
                         </div>
 
-                        <div className="space-y-2">
-                            <Label className="text-[10px] font-black uppercase tracking-widest text-slate-400">Headline (Optional)</Label>
+                        <div className="space-y-2 pt-2 border-t border-slate-100">
+                            <Label className="text-[10px] font-black uppercase tracking-widest text-slate-400">Headline (Optional — leave empty for clean artwork)</Label>
                             <Input value={bannerForm.title} onChange={e => setBannerForm({ ...bannerForm, title: e.target.value })}
-                                placeholder="e.g. NEW IMAT 2025 Book" className="h-11 rounded-2xl bg-slate-50 border-slate-100" />
+                                placeholder="e.g. CEnT-S Mock Test Series" className="h-11 rounded-2xl bg-slate-50 border-slate-100" />
                         </div>
 
                         <div className="space-y-2">
                             <Label className="text-[10px] font-black uppercase tracking-widest text-slate-400">Subtitle (Optional)</Label>
                             <Input value={bannerForm.subtitle} onChange={e => setBannerForm({ ...bannerForm, subtitle: e.target.value })}
-                                placeholder="e.g. 50% off this week only" className="h-11 rounded-2xl bg-slate-50 border-slate-100" />
+                                placeholder="e.g. Exam-like practice & solutions" className="h-11 rounded-2xl bg-slate-50 border-slate-100" />
                         </div>
 
-                        <div className="grid grid-cols-2 gap-4">
-                            <div className="space-y-2">
-                                <Label className="text-[10px] font-black uppercase tracking-widest text-slate-400">Badge</Label>
-                                <Input value={bannerForm.badge_text} onChange={e => setBannerForm({ ...bannerForm, badge_text: e.target.value })}
-                                    placeholder="NEW / SALE" className="h-11 rounded-2xl bg-slate-50 border-slate-100" />
-                            </div>
-                            <div className="space-y-2">
-                                <Label className="text-[10px] font-black uppercase tracking-widest text-slate-400">Link URL</Label>
-                                <Input value={bannerForm.link_url} onChange={e => setBannerForm({ ...bannerForm, link_url: e.target.value })}
-                                    placeholder="/store/..." className="h-11 rounded-2xl bg-slate-50 border-slate-100" />
-                            </div>
+                        <div className="space-y-2">
+                            <Label className="text-[10px] font-black uppercase tracking-widest text-slate-400">Overlay Pill Badge (Optional)</Label>
+                            <Input value={bannerForm.badge_text} onChange={e => setBannerForm({ ...bannerForm, badge_text: e.target.value })}
+                                placeholder="e.g. NEW / LIMITED" className="h-11 rounded-2xl bg-slate-50 border-slate-100" />
                         </div>
 
                         <div className="flex gap-3 pt-2">
@@ -343,23 +416,38 @@ export default function LayoutManager() {
                                             banner.is_active ? "border-slate-100 dark:border-slate-800" : "border-dashed border-slate-200 dark:border-slate-700 opacity-60"
                                         )}
                                     >
-                                        <div className="w-32 h-20 rounded-2xl overflow-hidden shrink-0 bg-slate-50 border border-slate-100">
-                                            <img src={banner.image_url} alt={banner.title || ''} className="w-full h-full object-cover" />
+                                        <div className="flex items-center gap-2 shrink-0">
+                                            <div className="w-28 h-16 rounded-xl overflow-hidden bg-slate-50 border border-slate-100">
+                                                <img src={banner.image_url} alt={banner.title || ''} className="w-full h-full object-cover" />
+                                            </div>
+                                            {banner.mobile_image_url && (
+                                                <div className="w-12 h-16 rounded-xl overflow-hidden bg-purple-50 border border-purple-200 hidden sm:block" title="Mobile banner configured">
+                                                    <img src={banner.mobile_image_url} alt="Mobile" className="w-full h-full object-cover" />
+                                                </div>
+                                            )}
                                         </div>
                                         <div className="flex-1 min-w-0">
-                                            <div className="flex items-center gap-2 mb-1">
+                                            <div className="flex items-center flex-wrap gap-1.5 mb-1">
+                                                <span className={cn(
+                                                    "px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider",
+                                                    banner.mobile_image_url
+                                                        ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
+                                                        : "bg-slate-100 text-slate-500"
+                                                )}>
+                                                    {banner.mobile_image_url ? 'Desktop + Mobile' : 'Desktop Only'}
+                                                </span>
                                                 {banner.badge_text && (
                                                     <span className="px-2 py-0.5 rounded-full bg-amber-50 text-amber-600 border border-amber-100 text-[9px] font-black uppercase tracking-widest">
                                                         {banner.badge_text}
                                                     </span>
                                                 )}
                                                 <h4 className="font-black text-slate-900 dark:text-white text-sm truncate">
-                                                    {banner.title || 'Untitled Banner'}
+                                                    {banner.title || 'Artwork Banner'}
                                                 </h4>
                                             </div>
                                             {banner.subtitle && <p className="text-xs text-slate-400 truncate">{banner.subtitle}</p>}
                                             {banner.link_url && (
-                                                <p className="text-[10px] text-indigo-400 font-mono mt-1 truncate">{banner.link_url}</p>
+                                                <p className="text-[10px] text-indigo-500 font-mono mt-1 truncate">→ {banner.link_url}</p>
                                             )}
                                         </div>
                                         <div className="flex flex-col gap-1">

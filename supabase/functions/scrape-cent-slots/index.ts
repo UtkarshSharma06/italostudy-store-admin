@@ -272,8 +272,10 @@ serve(async (req: Request) => {
                             })
                             : "N/A";
                         const seats = s.seats_count ? `${s.seats_count} seats` : "seats open";
-                        const tag = s.location === "CENT@CASA" ? "🏠 CASA" : "🏛 UNI";
-                        return `${tag} <b>${s.city}</b> — ${s.university}\n📅 <b>${testDate}</b>  ⏰ Deadline: ${deadline}\n✅ <b>${seats} available — BOOK NOW!</b>`;
+                        const isCasa = s.location === "CENT@CASA";
+                        const typeEmoji = isCasa ? "🏠" : "🏛";
+                        const typeLabel = isCasa ? "CENT@CASA — Home" : "CENT@UNI — University";
+                        return `${typeEmoji} <b>${typeLabel}</b>\n📍 <b>${s.city}</b> — ${s.university}\n📅 <b>${testDate}</b>  ⏰ Deadline: ${deadline}\n✅ <b>${seats} available — BOOK NOW!</b>`;
                     }).join("\n\n");
 
                     const message =

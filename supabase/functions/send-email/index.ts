@@ -28,13 +28,13 @@ serve(async (req: Request) => {
                 Authorization: `Bearer ${RESEND_API_KEY}`,
             },
             body: JSON.stringify({
-                from: payload.from || "ItaloStudy Support <contact@italostudy.com>",
+                from: payload.from || "ItaloStudy Support <info@italostudy.com>",
                 to: payload.to,
                 subject: payload.subject,
                 html: payload.html,
                 cc: payload.cc,
                 bcc: payload.bcc,
-                reply_to: payload.reply_to || "contact@italostudy.com",
+                reply_to: payload.reply_to || "info@italostudy.com",
                 attachments: payload.attachments,
             }),
         });

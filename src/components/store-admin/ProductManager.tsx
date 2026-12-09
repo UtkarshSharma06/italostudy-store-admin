@@ -59,7 +59,18 @@ interface Product {
     canonical_url?: string;
     sale_ends_at?: string | null;
     sample_url?: string | null;
+    badge_label?: string | null;
+    metadata?: Record<string, any> | null;
 }
+
+const BADGE_OPTIONS = [
+    { value: '', label: 'None', cls: 'bg-slate-100 text-slate-600 border-slate-200' },
+    { value: 'most_popular', label: '👑 Most Popular', cls: 'bg-purple-50 text-purple-700 border-purple-200' },
+    { value: 'best_value', label: '💎 Best Value', cls: 'bg-amber-50 text-amber-800 border-amber-200' },
+    { value: 'most_rated', label: '⭐ Most Rated', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+    { value: 'bestseller', label: '🔥 Bestseller', cls: 'bg-rose-50 text-rose-700 border-rose-200' },
+    { value: 'new_release', label: '✨ New Release', cls: 'bg-indigo-50 text-indigo-700 border-indigo-200' },
+] as const;
 
 interface Category {
     id: string;
@@ -103,6 +114,11 @@ export default function ProductManager() {
         is_active: true,
         sale_ends_at: '',
         sample_url: '',
+        badge_label: '',
+        show_bundle_addons: 'auto' as 'auto' | 'enabled' | 'disabled',
+        upsell_product_ids: [] as string[],
+        bundle_section_title: '',
+        existing_metadata: {} as Record<string, any>,
         prefilled_reviews: ''
     });
 
@@ -144,7 +160,29 @@ export default function ProductManager() {
 
         setIsSubmitting(true);
 
-        const { prefilled_reviews, ...sanitizedFormData } = formData;
+        const {
+            prefilled_reviews,
+            badge_label,
+            show_bundle_addons,
+            upsell_product_ids,
+            bundle_section_title,
+            existing_metadata,
+            ...sanitizedFormData
+        } = formData;
+
+        const nextMetadata = { ...(existing_metadata || {}) };
+        if (badge_label) {
+            nextMetadata.badge_label = badge_label;
+        } else {
+            delete nextMetadata.badge_label;
+        }
+        nextMetadata.show_bundle_addons = show_bundle_addons || 'auto';
+        nextMetadata.upsell_product_ids = Array.isArray(upsell_product_ids) ? upsell_product_ids : [];
+        if (bundle_section_title?.trim()) {
+            nextMetadata.bundle_section_title = bundle_section_title.trim();
+        } else {
+            delete nextMetadata.bundle_section_title;
+        }
 
         const productData = {
             ...sanitizedFormData,
@@ -157,6 +195,7 @@ export default function ProductManager() {
             download_url: formData.type === 'digital' ? formData.download_url : null,
             sample_url: formData.type === 'digital' ? formData.sample_url : null,
             sale_ends_at: formData.sale_ends_at || null,
+            metadata: nextMetadata,
             category_id: formData.category_id || null,
             bundle_items: formData.is_bundle ? formData.bundle_items : []
         };
@@ -257,6 +296,11 @@ export default function ProductManager() {
             is_active: true,
             sale_ends_at: '',
             sample_url: '',
+            badge_label: '',
+            show_bundle_addons: 'auto',
+            upsell_product_ids: [],
+            bundle_section_title: '',
+            existing_metadata: {},
             prefilled_reviews: ''
         });
         setEditingId(null);
@@ -288,6 +332,11 @@ export default function ProductManager() {
             is_active: product.is_active,
             sale_ends_at: product.sale_ends_at ? new Date(product.sale_ends_at).toISOString().slice(0, 16) : '',
             sample_url: product.sample_url || '',
+            badge_label: product.metadata?.badge_label || product.badge_label || '',
+            show_bundle_addons: (product.metadata?.show_bundle_addons as 'auto' | 'enabled' | 'disabled') || 'auto',
+            upsell_product_ids: Array.isArray(product.metadata?.upsell_product_ids) ? product.metadata.upsell_product_ids : [],
+            bundle_section_title: product.metadata?.bundle_section_title || '',
+            existing_metadata: (product.metadata && typeof product.metadata === 'object') ? product.metadata : {},
             prefilled_reviews: ''
         });
         setIsFormOpen(true);
@@ -352,6 +401,15 @@ export default function ProductManager() {
             bundle_items: prev.bundle_items.includes(id)
                 ? prev.bundle_items.filter(i => i !== id)
                 : [...prev.bundle_items, id]
+        }));
+    };
+
+    const toggleUpsellProduct = (id: string) => {
+        setFormData(prev => ({
+            ...prev,
+            upsell_product_ids: prev.upsell_product_ids.includes(id)
+                ? prev.upsell_product_ids.filter(i => i !== id)
+                : [...prev.upsell_product_ids, id]
         }));
     };
 
@@ -422,11 +480,22 @@ export default function ProductManager() {
                                 className="group relative bg-white dark:bg-slate-900 rounded-[2.5rem] border border-slate-100 dark:border-slate-800 p-6 hover:shadow-2xl hover:shadow-indigo-500/10 transition-all duration-500 overflow-hidden"
                             >
                                 <div className="flex justify-between items-start mb-4">
-                                    <div className={cn(
-                                        "px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-widest border",
-                                        p.type === 'digital' ? "bg-indigo-50 text-indigo-600 border-indigo-100" : "bg-emerald-50 text-emerald-600 border-emerald-100"
-                                    )}>
-                                        {p.type}
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                        <div className={cn(
+                                            "px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-widest border",
+                                            p.type === 'digital' ? "bg-indigo-50 text-indigo-600 border-indigo-100" : "bg-emerald-50 text-emerald-600 border-emerald-100"
+                                        )}>
+                                            {p.type}
+                                        </div>
+                                        {(p.metadata?.badge_label || p.badge_label) && (() => {
+                                            const badgeKey = p.metadata?.badge_label || p.badge_label;
+                                            const badgeMeta = BADGE_OPTIONS.find(b => b.value === badgeKey);
+                                            return badgeMeta ? (
+                                                <span className={cn("px-2.5 py-1 rounded-full text-[10px] font-black border", badgeMeta.cls)}>
+                                                    {badgeMeta.label}
+                                                </span>
+                                            ) : null;
+                                        })()}
                                     </div>
                                     <div className="flex gap-1">
                                         <button onClick={() => startEdit(p)} className="p-2 hover:bg-slate-50 rounded-xl text-slate-400 hover:text-indigo-600 transition-colors">
@@ -612,21 +681,49 @@ export default function ProductManager() {
                                         </select>
                                     </div>
 
+                                    <div className="space-y-2.5 col-span-2 p-5 bg-purple-50/40 border border-purple-100 rounded-3xl">
+                                        <div>
+                                            <Label className="text-[10px] font-black uppercase tracking-widest text-purple-900">
+                                                Card Highlight Badge (Optional)
+                                            </Label>
+                                            <p className="text-[10px] text-purple-700/70 font-medium mt-0.5">
+                                                Displays a prominent pill badge above this product card in the Storefront.
+                                            </p>
+                                        </div>
+                                        <div className="flex flex-wrap gap-2">
+                                            {BADGE_OPTIONS.map(opt => (
+                                                <button
+                                                    key={opt.value || 'none'}
+                                                    type="button"
+                                                    onClick={() => setFormData({ ...formData, badge_label: opt.value })}
+                                                    className={cn(
+                                                        "px-3.5 py-2 rounded-xl text-xs font-bold border transition-all",
+                                                        formData.badge_label === opt.value
+                                                            ? "bg-purple-600 text-white border-purple-600 shadow-sm"
+                                                            : "bg-white text-slate-700 border-slate-200 hover:border-purple-300"
+                                                    )}
+                                                >
+                                                    {opt.label}
+                                                </button>
+                                            ))}
+                                        </div>
+                                    </div>
+
                                     {formData.type === 'digital' && (
                                         <div className="space-y-3 col-span-2">
                                             <div className="flex items-center justify-between">
                                                 <div className="flex items-center gap-2">
-                                                    <Label className="text-[10px] font-black uppercase tracking-widest text-slate-400">Download URL / Resource ID</Label>
+                                                    <Label className="text-[10px] font-black uppercase tracking-widest text-slate-400">Private Storage Path / Resource ID</Label>
                                                     <div className="flex items-center gap-1.5 px-2 py-0.5 rounded bg-indigo-50 border border-indigo-100">
                                                         <ShieldCheck className="w-3 h-3 text-indigo-600" />
-                                                        <span className="text-[8px] font-black uppercase text-indigo-600 tracking-widest">1-hr Secure Link Enabled</span>
+                                                        <span className="text-[8px] font-black uppercase text-indigo-600 tracking-widest">Watermarked In-App Reader</span>
                                                     </div>
                                                 </div>
                                             </div>
                                             <Input 
                                                 value={formData.download_url} 
                                                 onChange={(e) => setFormData({...formData, download_url: e.target.value})}
-                                                placeholder="Enter Cloudinary Public ID (e.g. store/biology-book)"
+                                                placeholder="cent-s book/my-book.pdf (or Cloudinary Public ID)"
                                                 className="h-12 rounded-2xl bg-slate-50 border-slate-100"
                                             />
                                             <div className="mt-4 pt-4 border-t border-indigo-100/50">
@@ -641,7 +738,7 @@ export default function ProductManager() {
                                             <div className="space-y-1.5 px-1 pt-1">
                                                 <p className="text-[10px] text-slate-500 font-medium flex items-center gap-1.5">
                                                     <AlertCircle className="w-3 h-3 text-indigo-600" />
-                                                    For highest security, enter the <strong>Cloudinary Public ID</strong>. Students will receive a unique link valid for 1 hour.
+                                                    Enter the private Supabase bucket path (e.g. <strong>cent-s book/file.pdf</strong>). PDFs stream directly into the watermarked in-app reader with no shareable link.
                                                 </p>
                                                 <p className="text-[10px] text-amber-600 font-bold flex items-center gap-1.5">
                                                     <ShieldCheck className="w-3 h-3" />
@@ -691,6 +788,107 @@ export default function ProductManager() {
                                                             <span className="text-[11px] font-bold line-clamp-1">{p.title}</span>
                                                         </button>
                                                     ))}
+                                                </div>
+                                            </div>
+                                        )}
+                                    </div>
+
+                                    {/* Product Page "Build Your Study Bundle" Add-ons Control */}
+                                    <div className="space-y-4 col-span-2 p-6 bg-purple-50/40 rounded-[2rem] border border-purple-100">
+                                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                            <div>
+                                                <Label className="text-[10px] font-black uppercase tracking-widest text-purple-950">
+                                                    Product Page Bundle / Add-ons Box
+                                                </Label>
+                                                <p className="text-[10px] text-purple-700/75 font-medium mt-0.5">
+                                                    Control whether &ldquo;Build Your Study Bundle&rdquo; shows on this product&apos;s page and choose exact companion items.
+                                                </p>
+                                            </div>
+                                            <div className="flex bg-white p-1 rounded-xl border border-purple-100 shrink-0 w-fit">
+                                                {([
+                                                    { value: 'auto', label: 'Auto' },
+                                                    { value: 'enabled', label: 'Show' },
+                                                    { value: 'disabled', label: 'Hide' },
+                                                ] as const).map(mode => (
+                                                    <button
+                                                        key={mode.value}
+                                                        type="button"
+                                                        onClick={() => setFormData(prev => ({ ...prev, show_bundle_addons: mode.value }))}
+                                                        className={cn(
+                                                            "px-3 py-1.5 rounded-lg text-[10px] font-black uppercase tracking-wider transition-all",
+                                                            formData.show_bundle_addons === mode.value
+                                                                ? "bg-purple-600 text-white shadow-sm"
+                                                                : "text-slate-500 hover:text-slate-800"
+                                                        )}
+                                                    >
+                                                        {mode.label}
+                                                    </button>
+                                                ))}
+                                            </div>
+                                        </div>
+
+                                        {formData.show_bundle_addons !== 'disabled' && (
+                                            <div className="space-y-3 pt-1">
+                                                <div className="space-y-1.5">
+                                                    <Label className="text-[10px] font-black uppercase tracking-widest text-purple-900">
+                                                        Custom Section Heading (Optional)
+                                                    </Label>
+                                                    <Input
+                                                        value={formData.bundle_section_title}
+                                                        onChange={e => setFormData(prev => ({ ...prev, bundle_section_title: e.target.value }))}
+                                                        placeholder="Build Your Study Bundle (default) · e.g. Add Mock Series"
+                                                        className="h-10 rounded-xl bg-white border-purple-100 text-xs"
+                                                    />
+                                                </div>
+
+                                                <div className="space-y-2">
+                                                    <div className="flex items-center justify-between">
+                                                        <p className="text-[10px] font-black text-purple-900 uppercase tracking-widest">
+                                                            Pick Companion Products to Show ({formData.upsell_product_ids.length} selected)
+                                                        </p>
+                                                        {formData.upsell_product_ids.length > 0 && (
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => setFormData(prev => ({ ...prev, upsell_product_ids: [] }))}
+                                                                className="text-[10px] font-bold text-rose-500 hover:underline"
+                                                            >
+                                                                Use Auto
+                                                            </button>
+                                                        )}
+                                                    </div>
+                                                    <p className="text-[10px] text-slate-500">
+                                                        Leave none selected to auto-pick same-category books (for Bundles, Auto hides books already inside this bundle).
+                                                    </p>
+                                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-44 overflow-y-auto pr-1 custom-scrollbar">
+                                                        {products
+                                                            .filter(p => p.id !== editingId && !(formData.is_bundle && formData.bundle_items.includes(p.id)))
+                                                            .map(p => (
+                                                                <button
+                                                                    key={p.id}
+                                                                    type="button"
+                                                                    onClick={() => toggleUpsellProduct(p.id)}
+                                                                    className={cn(
+                                                                        "flex items-center justify-between gap-2 p-2.5 rounded-xl border text-left transition-all",
+                                                                        formData.upsell_product_ids.includes(p.id)
+                                                                            ? "border-purple-500 bg-purple-50 text-purple-900 shadow-sm"
+                                                                            : "border-slate-100 bg-white text-slate-600 hover:border-purple-200"
+                                                                    )}
+                                                                >
+                                                                    <div className="flex items-center gap-2 min-w-0">
+                                                                        <div className={cn(
+                                                                            "w-3.5 h-3.5 rounded border flex-shrink-0 flex items-center justify-center",
+                                                                            formData.upsell_product_ids.includes(p.id)
+                                                                                ? "bg-purple-600 border-purple-600"
+                                                                                : "border-slate-300 bg-white"
+                                                                        )}>
+                                                                            {formData.upsell_product_ids.includes(p.id) && <Check className="w-2.5 h-2.5 text-white" />}
+                                                                        </div>
+                                                                        <span className="text-[11px] font-bold truncate">{p.title}</span>
+                                                                    </div>
+                                                                    <span className="text-[10px] font-bold text-slate-400 shrink-0">€{p.price}</span>
+                                                                </button>
+                                                            ))}
+                                                    </div>
                                                 </div>
                                             </div>
                                         )}
