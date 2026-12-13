@@ -284,6 +284,23 @@ serve(async (req: Request) => {
         // ─── Mark transaction completed ───────────────────────────────────────────
         console.log('Marking transaction completed:', transaction_id);
         const finalRef = resolvedPaymentId || dodoPaymentData?.id || dodoSessionId || transaction_id;
+
+        if (finalRef && finalRef !== transaction_id) {
+            const { data: replayTxn } = await supabaseAdmin
+                .from('transactions')
+                .select('id')
+                .eq('provider_transaction_id', finalRef)
+                .eq('status', 'completed')
+                .neq('id', transaction_id)
+                .limit(1)
+                .maybeSingle();
+            if (replayTxn?.id) {
+                console.error('Dodo payment replay blocked on transaction:', finalRef, 'claimed by', replayTxn.id);
+                return new Response(JSON.stringify({ success: false, message: 'This payment reference has already been used.' }), {
+                    status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+                });
+            }
+        }
         const { error: updateErr } = await supabaseAdmin
             .from('transactions')
             .update({

@@ -117,40 +117,72 @@ serve(async (req: Request) => {
 
             const payId = razorpay_payment_id || payment_id;
             const rzpOrderId = razorpay_order_id || order.razorpay_order_id;
+            if (!order.razorpay_order_id) {
+                return jsonRes({ error: 'Order does not have a valid server-created Razorpay order ID.' });
+            }
             if (!payId || !rzpOrderId || !razorpay_signature) {
                 return jsonRes({ error: 'Missing Razorpay payment signature or order reference.' });
             }
 
-            if (order.razorpay_order_id && order.razorpay_order_id !== rzpOrderId) {
+            if (order.razorpay_order_id !== rzpOrderId) {
                 return jsonRes({ error: 'Razorpay order ID mismatch.' });
             }
 
-            const expectedSig = await computeHmacSha256Hex(rzpKeySecret, `${rzpOrderId}|${payId}`);
+            const expectedSig = await computeHmacSha256Hex(rzpKeySecret, `${order.razorpay_order_id}|${payId}`);
             if (!timingSafeEqualHex(expectedSig, String(razorpay_signature).toLowerCase())) {
                 console.error('Razorpay HMAC verification failed for order:', store_order_id);
                 return jsonRes({ error: 'Invalid Razorpay payment signature.' });
             }
 
-            // Double-check live status & captured amount from Razorpay API
+            // Double-check live status, currency & captured amount from Razorpay API
             const auth = btoa(`${rzpKeyId}:${rzpKeySecret}`);
-            const rzpRes = await fetch(`https://api.razorpay.com/v1/payments/${payId}`, {
+            const rzpRes = await fetch(`https://api.razorpay.com/v1/payments/${encodeURIComponent(payId)}`, {
                 headers: { 'Authorization': `Basic ${auth}` },
             });
             if (!rzpRes.ok) {
                 return jsonRes({ error: 'Could not confirm payment with Razorpay API.' });
             }
-            const rzpPayment = await rzpRes.json();
+            let rzpPayment = await rzpRes.json();
 
-            if (!['captured', 'authorized'].includes(String(rzpPayment?.status || '').toLowerCase())) {
-                return jsonRes({ error: `Razorpay payment is not captured (status: ${rzpPayment?.status}).` });
-            }
-            if (order.razorpay_order_id && rzpPayment.order_id !== order.razorpay_order_id) {
+            if (rzpPayment.order_id !== order.razorpay_order_id) {
                 return jsonRes({ error: 'Razorpay payment order binding mismatch.' });
             }
+            if (String(rzpPayment?.currency || '').toUpperCase() !== 'INR') {
+                return jsonRes({ error: 'Razorpay payment currency mismatch.' });
+            }
+
             const expectedPaise = Math.round(Number(order.regional_amount || 0) * 100);
-            if (expectedPaise > 0 && Number(rzpPayment.amount || 0) < expectedPaise) {
+            if (expectedPaise <= 0 || Number(rzpPayment.amount || 0) < expectedPaise) {
                 console.error('Razorpay amount mismatch:', rzpPayment.amount, '< expected', expectedPaise);
                 return jsonRes({ error: 'Razorpay paid amount does not match order total.' });
+            }
+
+            let rzpStatus = String(rzpPayment?.status || '').toLowerCase();
+            if (rzpStatus === 'authorized') {
+                // Capture authorized payment strictly before marking order paid
+                const capRes = await fetch(`https://api.razorpay.com/v1/payments/${encodeURIComponent(payId)}/capture`, {
+                    method: 'POST',
+                    headers: {
+                        'Authorization': `Basic ${auth}`,
+                        'Content-Type': 'application/json',
+                    },
+                    body: JSON.stringify({
+                        amount: Number(rzpPayment.amount),
+                        currency: 'INR',
+                    }),
+                });
+                if (capRes.ok) {
+                    rzpPayment = await capRes.json();
+                    rzpStatus = String(rzpPayment?.status || '').toLowerCase();
+                } else {
+                    const errTxt = await capRes.text();
+                    console.error('Razorpay capture failed:', errTxt);
+                    return jsonRes({ error: 'Razorpay payment was authorized but capture failed.' });
+                }
+            }
+
+            if (rzpStatus !== 'captured') {
+                return jsonRes({ error: `Razorpay payment is not captured (status: ${rzpPayment?.status}).` });
             }
 
             verifiedIntentId = payId;
@@ -206,14 +238,14 @@ serve(async (req: Request) => {
             if (!verifiedDodo) {
                 const { data: completedTxn } = await supabaseAdmin
                     .from('transactions')
-                    .select('id, provider_transaction_id, metadata')
+                    .select('id, amount, currency, provider_transaction_id, metadata')
                     .eq('user_id', user.id)
                     .eq('status', 'completed')
                     .eq('plan_id', 'STORE_ORDER')
                     .contains('metadata', { store_order_id })
                     .maybeSingle();
 
-                if (completedTxn) {
+                if (completedTxn && Number(completedTxn.amount || 0) + 0.05 >= Number(order.total_amount || 0)) {
                     verifiedDodo = true;
                     resolvedPayId = completedTxn.provider_transaction_id || resolvedPayId || completedTxn.id;
                 }
@@ -236,6 +268,21 @@ serve(async (req: Request) => {
             verifiedIntentId = resolvedPayId || order.dodo_session_id || 'dodo-verified';
         } else {
             return jsonRes({ error: 'Unsupported or unverified payment gateway.' });
+        }
+
+        // ─── Prevent payment ID replay across distinct orders ─────────────────────
+        if (verifiedIntentId && !['dodo-verified', 'beta', 'coupon'].includes(verifiedIntentId)) {
+            const { data: existingClaim } = await supabaseAdmin
+                .from('store_orders')
+                .select('id')
+                .eq('payment_intent_id', verifiedIntentId)
+                .neq('id', store_order_id)
+                .limit(1)
+                .maybeSingle();
+            if (existingClaim?.id) {
+                console.error(`Payment replay blocked: ${verifiedIntentId} already used by order ${existingClaim.id}`);
+                return jsonRes({ error: 'This payment reference has already been used for another order.' });
+            }
         }
 
         // ─── Atomically finalize order, decrement stock, increment coupon ─────────

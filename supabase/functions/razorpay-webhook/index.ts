@@ -23,6 +23,15 @@ const corsHeaders = {
 };
 
 // ── Signature verification ──────────────────────────────────────────────────
+function timingSafeEqualHex(a: string, b: string): boolean {
+    if (!a || !b || a.length !== b.length) return false;
+    let diff = 0;
+    for (let i = 0; i < a.length; i++) {
+        diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+    }
+    return diff === 0;
+}
+
 async function verifyRazorpaySignature(body: string, signature: string, secret: string): Promise<boolean> {
     try {
         const encoder = new TextEncoder();
@@ -37,7 +46,7 @@ async function verifyRazorpaySignature(body: string, signature: string, secret: 
         const expectedSig = Array.from(new Uint8Array(sigBuffer))
             .map(b => b.toString(16).padStart(2, '0'))
             .join('');
-        return expectedSig === signature;
+        return timingSafeEqualHex(expectedSig, String(signature).toLowerCase());
     } catch {
         return false;
     }
@@ -53,7 +62,7 @@ Deno.serve(async (req: Request) => {
         Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || ''
     );
 
-    // ── Signature check ────────────────────────────────────────────────────────
+    // ── Signature check (FAIL CLOSED if secret is missing) ─────────────────────
     let webhookSecret = Deno.env.get('RAZORPAY_WEBHOOK_SECRET');
     if (!webhookSecret) {
         const { data: gwCfg } = await supabaseAdmin
@@ -63,18 +72,21 @@ Deno.serve(async (req: Request) => {
             .maybeSingle();
         webhookSecret = gwCfg?.value?.razorpay?.webhook_secret || '';
     }
-    if (webhookSecret) {
-        const signature = req.headers.get('x-razorpay-signature') || '';
-        const valid = signature ? await verifyRazorpaySignature(rawBody, signature, webhookSecret) : false;
-        if (!valid) {
-            console.error('❌ Razorpay webhook signature mismatch — ignoring request');
-            return new Response(JSON.stringify({ error: 'Invalid signature' }), {
-                status: 401,
-                headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-            });
-        }
-    } else {
-        console.warn('⚠️ RAZORPAY_WEBHOOK_SECRET not set — skipping signature verification (not recommended for production)');
+    if (!webhookSecret) {
+        console.error('❌ RAZORPAY_WEBHOOK_SECRET is not configured — rejecting webhook');
+        return new Response(JSON.stringify({ error: 'Webhook verification secret not configured' }), {
+            status: 500,
+            headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+    }
+    const signature = req.headers.get('x-razorpay-signature') || '';
+    const valid = signature ? await verifyRazorpaySignature(rawBody, signature, webhookSecret) : false;
+    if (!valid) {
+        console.error('❌ Razorpay webhook signature mismatch — ignoring request');
+        return new Response(JSON.stringify({ error: 'Invalid signature' }), {
+            status: 401,
+            headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
     }
 
     let event: any;
@@ -117,16 +129,45 @@ Deno.serve(async (req: Request) => {
             }
 
             if (storeOrder) {
+                if (payEntity && String(payEntity.status || '').toLowerCase() !== 'captured') {
+                    console.error(`❌ Razorpay webhook payment not captured for store_order=${storeOrder.id}: status=${payEntity.status}`);
+                    return jsonRes({ received: true, action: 'rejected', reason: 'not_captured' });
+                }
+                if (event.event === 'order.paid' && ordEntity && String(ordEntity.status || '').toLowerCase() !== 'paid') {
+                    return jsonRes({ received: true, action: 'rejected', reason: 'order_not_paid' });
+                }
+                if (storeOrder.razorpay_order_id && rzpOrderId && rzpOrderId !== storeOrder.razorpay_order_id) {
+                    console.error(`❌ Razorpay webhook order ID mismatch for store_order=${storeOrder.id}: ${rzpOrderId} != ${storeOrder.razorpay_order_id}`);
+                    return jsonRes({ received: true, action: 'rejected', reason: 'order_id_mismatch' });
+                }
+                const paidCurrency = String(payEntity?.currency || ordEntity?.currency || 'INR').toUpperCase();
+                if (paidCurrency !== 'INR') {
+                    return jsonRes({ received: true, action: 'rejected', reason: 'currency_mismatch' });
+                }
                 const paidPaise = Number(payEntity?.amount ?? ordEntity?.amount_paid ?? 0);
                 const expectedPaise = Math.round(Number(storeOrder.regional_amount || 0) * 100);
-                if (expectedPaise > 0 && paidPaise > 0 && paidPaise < expectedPaise) {
+                if (expectedPaise <= 0 || paidPaise < expectedPaise) {
                     console.error(`❌ Razorpay webhook amount mismatch for store_order=${storeOrder.id}: paid=${paidPaise} expected=${expectedPaise}`);
                     return jsonRes({ received: true, action: 'rejected', reason: 'amount_mismatch' });
                 }
 
+                const intentRef = rzpPaymentId || rzpOrderId || 'razorpay-webhook';
+                if (rzpPaymentId) {
+                    const { data: claimed } = await supabaseAdmin
+                        .from('store_orders')
+                        .select('id')
+                        .eq('payment_intent_id', rzpPaymentId)
+                        .neq('id', storeOrder.id)
+                        .limit(1)
+                        .maybeSingle();
+                    if (claimed?.id) {
+                        return jsonRes({ received: true, action: 'rejected', reason: 'payment_replay' });
+                    }
+                }
+
                 await supabaseAdmin.rpc('complete_store_order', {
                     p_store_order_id: storeOrder.id,
-                    p_payment_intent_id: rzpPaymentId || rzpOrderId || 'razorpay-webhook',
+                    p_payment_intent_id: intentRef,
                     p_gateway: 'razorpay',
                 });
 

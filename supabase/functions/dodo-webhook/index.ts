@@ -91,17 +91,21 @@ Deno.serve(async (req: Request) => {
         webhookSecret = cfg?.value?.dodo?.webhook_secret || '';
     }
 
-    if (webhookSecret) {
-        const valid = await verifyDodoSignature(req, rawBody, webhookSecret);
-        if (!valid) {
-            console.error('❌ Dodo webhook signature invalid or missing');
-            return new Response(JSON.stringify({ error: 'Invalid signature' }), {
-                status: 401,
-                headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-            });
-        }
-    } else {
-        console.warn('⚠️ DODO_WEBHOOK_SECRET not set — skipping signature verification');
+    if (!webhookSecret) {
+        console.error('❌ DODO_WEBHOOK_SECRET not configured — rejecting webhook');
+        return new Response(JSON.stringify({ error: 'Webhook verification secret not configured' }), {
+            status: 500,
+            headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+    }
+
+    const valid = await verifyDodoSignature(req, rawBody, webhookSecret);
+    if (!valid) {
+        console.error('❌ Dodo webhook signature invalid or missing');
+        return new Response(JSON.stringify({ error: 'Invalid signature' }), {
+            status: 401,
+            headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
     }
 
     let event: any;
