@@ -18,7 +18,8 @@ import {
     CreditCard,
     Zap,
     Truck,
-    MessageSquare
+    MessageSquare,
+    FileText
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { cn } from '@/lib/utils';
@@ -34,6 +35,7 @@ const CategoryManager = lazy(() => import('@/components/store-admin/CategoryMana
 const LayoutManager = lazy(() => import('@/components/store-admin/LayoutManager'));
 const CouponManager = lazy(() => import('@/components/store-admin/CouponManager'));
 const ReviewsManager = lazy(() => import('@/components/store-admin/ReviewsManager'));
+const StoreBlogManager = lazy(() => import('@/components/store-admin/blog/StoreBlogManager'));
 const navigationGroups = [
     {
         title: "Overview",
@@ -52,6 +54,12 @@ const navigationGroups = [
         ]
     },
     {
+        title: "Editorial & SEO",
+        items: [
+            { id: 'blog', label: 'Store Blog', icon: FileText },
+        ]
+    },
+    {
         title: "Design & Config",
         items: [
             { id: 'layout', label: 'Layout', icon: Layers },
@@ -67,6 +75,7 @@ const tabLabels: Record<string, { title: string; desc: string }> = {
     categories: { title: 'Product Categories', desc: 'Organise products by exam or subject' },
     coupons:    { title: 'Discount Coupons',    desc: 'Manage store-wide discount codes and offers' },
     reviews:    { title: 'Customer Reviews',    desc: 'Moderate student feedback and star ratings' },
+    blog:       { title: 'Store Blog',          desc: 'Publish SEO guides, book reviews & editorial content for store.italostudy.com/blog' },
     layout:     { title: 'Storefront Layout',     desc: 'Design your store homepage — banners & sections' },
     settings:   { title: 'Store Settings',   desc: 'Configure currency, tax and store preferences' },
 };
@@ -201,12 +210,13 @@ export default function StoreAdmin() {
 
                             {/* Tab panels */}
                             <div className="animate-in fade-in slide-in-from-bottom-4 duration-500">
-                                {activeTab === 'dashboard'  && <StoreDashboard />}
+                                {activeTab === 'dashboard'  && <StoreDashboard onSelectTab={setActiveTab} />}
                                 {activeTab === 'products'   && <ProductManager />}
                                 {activeTab === 'orders'     && <OrderManager />}
                                 {activeTab === 'categories' && <CategoryManager />}
                                 {activeTab === 'coupons'    && <CouponManager />}
                                 {activeTab === 'reviews'    && <ReviewsManager />}
+                                {activeTab === 'blog'       && <StoreBlogManager isSuperAdmin={isAdmin} />}
                                 {activeTab === 'layout'     && <LayoutManager />}
                                 {activeTab === 'settings'   && <StoreSettings />}
                             </div>
@@ -219,7 +229,7 @@ export default function StoreAdmin() {
 }
 
 // ── Optimized Store Dashboard ────────────────────────────────────────
-function StoreDashboard() {
+function StoreDashboard({ onSelectTab }: { onSelectTab: (tab: string) => void }) {
     const [stats, setStats] = useState({ sales: 0, orders: 0, products: 0, active_coupons: 0 });
     const [loading, setLoading] = useState(true);
 
@@ -253,6 +263,7 @@ function StoreDashboard() {
     const actions = [
         { label: 'Add Product', icon: Package, tab: 'products', color: 'bg-indigo-50 text-indigo-600' },
         { label: 'View Orders', icon: ShoppingBag, tab: 'orders', color: 'bg-emerald-50 text-emerald-600' },
+        { label: 'Write Blog Post', icon: FileText, tab: 'blog', color: 'bg-violet-50 text-violet-600' },
         { label: 'Create Coupon', icon: Ticket, tab: 'coupons', color: 'bg-rose-50 text-rose-600' },
         { label: 'Store Layout', icon: Layers, tab: 'layout', color: 'bg-amber-50 text-amber-600' },
     ];
@@ -289,9 +300,9 @@ function StoreDashboard() {
                     <h3 className="text-sm font-black uppercase tracking-widest text-[#0f172a] dark:text-white">Management Core</h3>
                 </div>
                 
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
                     {actions.map((action, i) => (
-                        <button key={i} className="flex flex-col items-center justify-center p-8 rounded-[2rem] border border-slate-100 dark:border-slate-800 hover:border-[#0f172a] dark:hover:border-indigo-500 transition-all group gap-4 bg-white dark:bg-slate-900 shadow-sm shadow-slate-100/50">
+                        <button key={i} type="button" onClick={() => onSelectTab(action.tab)} className="flex flex-col items-center justify-center p-8 rounded-[2rem] border border-slate-100 dark:border-slate-800 hover:border-[#0f172a] dark:hover:border-indigo-500 transition-all group gap-4 bg-white dark:bg-slate-900 shadow-sm shadow-slate-100/50">
                             <div className={cn("w-12 h-12 rounded-2xl flex items-center justify-center group-hover:scale-110 transition-transform", action.color)}>
                                 <action.icon className="w-6 h-6" />
                             </div>

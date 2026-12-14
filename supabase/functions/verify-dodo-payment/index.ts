@@ -8,10 +8,8 @@ const corsHeaders = {
     'Access-Control-Allow-Methods': 'POST, OPTIONS',
 };
 
-// Valid italostudy-app subscription plan IDs.
-// ONLY these are allowed to update profiles.selected_plan.
-// Anything else (e.g. 'STORE_ORDER') is treated as a store transaction.
-const VALID_PLAN_IDS = ['explorer', 'pro', 'elite', 'global'];
+// Non-subscription / store transaction markers
+const STORE_PLAN_IDS = ['STORE_ORDER', 'COURSE'];
 
 serve(async (req: Request) => {
     if (req.method === 'OPTIONS') {
@@ -80,7 +78,7 @@ serve(async (req: Request) => {
         // italostudy-app subscriptions use plan_id in VALID_PLAN_IDS.
         // These two paths are COMPLETELY separate — store never touches profiles,
         // subscriptions never touch store_orders.
-        const isStoreTransaction = !VALID_PLAN_IDS.includes(txn.plan_id);
+        const isStoreTransaction = STORE_PLAN_IDS.includes(txn.plan_id) || Boolean(txn.metadata?.store_order_id || txn.metadata?.storeOrderId);
         const storeOrderId = txn.metadata?.store_order_id || txn.metadata?.storeOrderId || null;
 
         console.log(`Type: ${isStoreTransaction ? 'STORE' : 'SUBSCRIPTION'} | plan_id: ${txn.plan_id} | storeOrderId: ${storeOrderId}`);
@@ -362,9 +360,9 @@ serve(async (req: Request) => {
         // ═════════════════════════════════════════════════════════════════════════
         const planId = txn.plan_id;
 
-        let tier = 'pro';
-        if (planId === 'global' || planId === 'elite') tier = 'global';
-        else if (planId === 'explorer') tier = 'initiate';
+        let tier = 'global';
+        if (planId === 'pro') tier = 'pro';
+        else if (planId === 'explorer' || planId === 'free') tier = 'initiate';
 
         // Read duration from columns first, fallback to metadata
         const durationValue = parseInt(txn.duration_value ?? txn.metadata?.duration_value ?? '1', 10) || 1;

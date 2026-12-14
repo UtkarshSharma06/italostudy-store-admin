@@ -13,13 +13,12 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { cn } from '@/lib/utils';
 import { format, startOfMonth, endOfMonth, subDays, isWithinInterval, startOfDay, endOfDay } from 'date-fns';
 import { toast } from 'sonner';
-import { 
-    AreaChart, Area, XAxis, YAxis, CartesianGrid, 
-    Tooltip as RechartsTooltip, ResponsiveContainer, 
-    BarChart, Bar, Cell 
+import {
+    AreaChart, Area, XAxis, YAxis, CartesianGrid,
+    Tooltip as RechartsTooltip, ResponsiveContainer,
+    BarChart, Bar, Cell
 } from 'recharts';
-import jsPDF from 'jspdf';
-import autoTable from 'jspdf-autotable';
+import { downloadStoreInvoice, formatInvoiceMoney } from '@/lib/invoiceGenerator';
 
 interface OrderItem {
     id: string;
@@ -30,6 +29,8 @@ interface OrderItem {
         title: string;
         type: 'digital' | 'physical';
         images: string[];
+        is_bundle?: boolean;
+        bundle_items?: string[];
     };
 }
 
@@ -41,16 +42,23 @@ interface Order {
     discount_amount: number;
     total_amount: number;
     currency: string;
+    regional_amount?: number | null;
+    regional_currency?: string | null;
     status: 'pending' | 'paid' | 'shipped' | 'delivered' | 'cancelled' | 'refunded';
     shipping_address: any;
     tracking_number: string | null;
     tracking_url: string | null;
     admin_notes: string | null;
     user_id: string;
-    customer?: { display_name: string | null; email: string | null; };
+    customer?: { display_name: string | null; email: string | null; first_name?: string | null; last_name?: string | null; phone_number?: string | null; };
     order_items?: OrderItem[];
     payment_method: string | null;
     payment_intent_id: string | null;
+    is_plan_order?: boolean;
+    plan_id?: string;
+    plan_name?: string;
+    plan_expiry_date?: string | null;
+    included_products?: any[];
 }
 
 interface OrderLog {
@@ -92,6 +100,7 @@ export default function OrderManager() {
     const [priceRange,       setPriceRange]       = useState({ min: 0, max: 1000 });
     const [orderLogs,        setOrderLogs]        = useState<OrderLog[]>([]);
     const [customerHistory,  setCustomerHistory]  = useState<{ count: number, total: number }>({ count: 0, total: 0 });
+    const [bundleProducts,   setBundleProducts]   = useState<Record<string, any>>({});
 
     // Edit panel state
     const [editTracking,  setEditTracking]  = useState('');
@@ -120,11 +129,11 @@ export default function OrderManager() {
             const { data, error } = await (supabase.from('store_orders' as any) as any)
                 .select(`
                     *,
-                    customer:user_id ( display_name, email ),
+                    customer:user_id ( display_name, email, first_name, last_name, phone_number ),
                     payment_method,
                     order_items:store_order_items (
                         id, quantity, unit_price,
-                        product:store_products ( id, title, type, images, gst_percentage )
+                        product:store_products ( id, title, type, images, gst_percentage, is_bundle, bundle_items )
                     )
                 `)
                 .order('created_at', { ascending: false });
@@ -133,7 +142,194 @@ export default function OrderManager() {
                 console.error('Supabase Query Error:', error);
                 throw error;
             }
-            setOrders((data as any) || []);
+            const storeOrdersData: Order[] = (data as any) || [];
+
+            // Resolve bundle child products for store order invoices
+            const allBundleItemIds = new Set<string>();
+            storeOrdersData.forEach((o: any) => {
+                o.order_items?.forEach((it: any) => {
+                    if (it.product?.is_bundle && Array.isArray(it.product?.bundle_items)) {
+                        it.product.bundle_items.forEach((cid: string) => allBundleItemIds.add(cid));
+                    }
+                });
+            });
+            if (allBundleItemIds.size > 0) {
+                const { data: bRows } = await (supabase.from('store_products' as any) as any)
+                    .select('id, title, type, images')
+                    .in('id', Array.from(allBundleItemIds));
+                const bMap: Record<string, any> = {};
+                (bRows || []).forEach((b: any) => { bMap[b.id] = b; });
+                setBundleProducts(bMap);
+            } else {
+                setBundleProducts({});
+            }
+
+            // Resolve Global Plus / plan-included Store orders (transactions + admin-granted profiles)
+            const planOrdersList: Order[] = [];
+            try {
+                const { data: pricingSetting } = await (supabase.from('system_settings') as any)
+                    .select('value')
+                    .eq('key', 'pricing_plans')
+                    .maybeSingle();
+
+                const allPlans: any[] = Array.isArray((pricingSetting?.value as any)?.plans)
+                    ? (pricingSetting?.value as any).plans
+                    : [];
+                const planMap = new Map<string, any>(allPlans.map((p: any) => [p.id, p]));
+                const qualifyingPlanIds = allPlans
+                    .filter((p: any) => p.id === 'global_plus' || (Array.isArray(p.includedProductIds) && p.includedProductIds.length > 0))
+                    .map((p: any) => p.id);
+                if (!qualifyingPlanIds.includes('global_plus')) qualifyingPlanIds.push('global_plus');
+
+                const allIncludedIds = new Set<string>();
+                qualifyingPlanIds.forEach((pid) => {
+                    const p = planMap.get(pid);
+                    (p?.includedProductIds || []).forEach((id: string) => allIncludedIds.add(id));
+                });
+
+                const directMap = new Map<string, any>();
+                const childIds: string[] = [];
+                if (allIncludedIds.size > 0) {
+                    const { data: pRows } = await (supabase.from('store_products' as any) as any)
+                        .select('id, title, type, images, is_bundle, bundle_items')
+                        .in('id', Array.from(allIncludedIds));
+                    (pRows || []).forEach((pr: any) => {
+                        directMap.set(pr.id, pr);
+                        if (pr.is_bundle && Array.isArray(pr.bundle_items)) {
+                            pr.bundle_items.forEach((cid: string) => childIds.push(cid));
+                        }
+                    });
+                }
+                const childMap = new Map<string, any>();
+                if (childIds.length > 0) {
+                    const { data: cRows } = await (supabase.from('store_products' as any) as any)
+                        .select('id, title, type, images')
+                        .in('id', childIds);
+                    (cRows || []).forEach((cr: any) => childMap.set(cr.id, cr));
+                }
+
+                const resolveBooksForPlan = (pid: string): any[] => {
+                    const p = planMap.get(pid);
+                    const ids: string[] = Array.isArray(p?.includedProductIds) ? p.includedProductIds : [];
+                    const list: any[] = [];
+                    const seen = new Set<string>();
+                    ids.forEach((id) => {
+                        const pr = directMap.get(id);
+                        if (!pr) return;
+                        if (pr.is_bundle && Array.isArray(pr.bundle_items)) {
+                            pr.bundle_items.forEach((cid: string) => {
+                                const child = childMap.get(cid);
+                                if (child && !seen.has(child.id)) {
+                                    seen.add(child.id);
+                                    list.push(child);
+                                }
+                            });
+                        } else if (!seen.has(pr.id)) {
+                            seen.add(pr.id);
+                            list.push(pr);
+                        }
+                    });
+                    return list;
+                };
+
+                const [{ data: planTxns }, { data: planProfiles }] = await Promise.all([
+                    (supabase.from('transactions') as any)
+                        .select('id, user_id, plan_id, amount, currency, payment_method, provider_transaction_id, status, created_at')
+                        .in('plan_id', qualifyingPlanIds)
+                        .eq('status', 'completed')
+                        .order('created_at', { ascending: false })
+                        .limit(200),
+                    (supabase.from('profiles') as any)
+                        .select('id, display_name, email, first_name, last_name, phone_number, selected_plan, subscription_expiry_date, updated_at')
+                        .in('selected_plan', qualifyingPlanIds)
+                        .limit(200),
+                ]);
+
+                const txnUserIds = Array.from(new Set((planTxns || []).map((t: any) => t.user_id).filter(Boolean)));
+                const profileMap = new Map<string, any>();
+                (planProfiles || []).forEach((pr: any) => profileMap.set(pr.id, pr));
+
+                const missingUserIds = txnUserIds.filter((uid) => !profileMap.has(uid as string));
+                if (missingUserIds.length > 0) {
+                    const { data: extraProfiles } = await (supabase.from('profiles') as any)
+                        .select('id, display_name, email, first_name, last_name, phone_number, selected_plan, subscription_expiry_date, updated_at')
+                        .in('id', missingUserIds);
+                    (extraProfiles || []).forEach((pr: any) => profileMap.set(pr.id, pr));
+                }
+
+                const usersWithTxn = new Set<string>();
+                (planTxns || []).forEach((txn: any) => {
+                    usersWithTxn.add(`${txn.user_id}:${txn.plan_id}`);
+                    const p = planMap.get(txn.plan_id);
+                    const cust = profileMap.get(txn.user_id);
+                    const includedList = resolveBooksForPlan(txn.plan_id);
+                    planOrdersList.push({
+                        id: `GP-${txn.id}`,
+                        created_at: txn.created_at || new Date().toISOString(),
+                        subtotal: Number(txn.amount || 0),
+                        tax_amount: 0,
+                        discount_amount: 0,
+                        total_amount: Number(txn.amount || 0),
+                        currency: (txn.currency || 'EUR').toUpperCase(),
+                        status: 'paid',
+                        shipping_address: null,
+                        tracking_number: null,
+                        tracking_url: null,
+                        admin_notes: null,
+                        user_id: txn.user_id,
+                        customer: cust || { display_name: 'Student', email: '' },
+                        order_items: [],
+                        payment_method: txn.payment_method || 'SECURE GATEWAY',
+                        payment_intent_id: txn.provider_transaction_id || null,
+                        is_plan_order: true,
+                        plan_id: txn.plan_id,
+                        plan_name: p?.name || 'Global Plus',
+                        plan_expiry_date: cust?.subscription_expiry_date || null,
+                        included_products: includedList,
+                    });
+                });
+
+                (planProfiles || []).forEach((pr: any) => {
+                    const key = `${pr.id}:${pr.selected_plan}`;
+                    if (usersWithTxn.has(key)) return;
+                    const expiryOk = !pr.subscription_expiry_date || new Date(pr.subscription_expiry_date).getTime() > Date.now();
+                    if (!expiryOk) return;
+                    const p = planMap.get(pr.selected_plan);
+                    const includedList = resolveBooksForPlan(pr.selected_plan);
+                    if (includedList.length === 0 && pr.selected_plan !== 'global_plus') return;
+                    planOrdersList.push({
+                        id: `GP-${pr.id}`,
+                        created_at: pr.updated_at || new Date().toISOString(),
+                        subtotal: 0,
+                        tax_amount: 0,
+                        discount_amount: 0,
+                        total_amount: 0,
+                        currency: 'EUR',
+                        status: 'paid',
+                        shipping_address: null,
+                        tracking_number: null,
+                        tracking_url: null,
+                        admin_notes: 'Plan pass active on student profile',
+                        user_id: pr.id,
+                        customer: pr,
+                        order_items: [],
+                        payment_method: 'GLOBAL PLUS PASS',
+                        payment_intent_id: null,
+                        is_plan_order: true,
+                        plan_id: pr.selected_plan,
+                        plan_name: p?.name || 'Global Plus',
+                        plan_expiry_date: pr.subscription_expiry_date || null,
+                        included_products: includedList,
+                    });
+                });
+            } catch (planErr) {
+                console.warn('Could not load Global Plus pass orders:', planErr);
+            }
+
+            const merged = [...planOrdersList, ...storeOrdersData].sort(
+                (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+            );
+            setOrders(merged);
         } catch (err: any) {
             console.error('Order Load Error Details:', err);
             toast.error(
@@ -153,8 +349,11 @@ export default function OrderManager() {
         setEditNotes(order.admin_notes || '');
         setEditStatus(order.status);
         
-        // Fetch logs and history
-        fetchOrderLogs(order.id);
+        if (order.is_plan_order) {
+            setOrderLogs([]);
+        } else {
+            fetchOrderLogs(order.id);
+        }
         fetchCustomerHistory(order.user_id);
     };
 
@@ -246,17 +445,21 @@ export default function OrderManager() {
     };
 
     const batchUpdateStatus = async (newStatus: string) => {
-        if (selectedOrderIds.length === 0) return;
+        const updatableIds = selectedOrderIds.filter(id => !id.startsWith('GP-'));
+        if (updatableIds.length === 0) {
+            toast.info('Plan pass orders cannot be bulk-updated here.');
+            return;
+        }
         setIsUpdating(true);
         try {
             const { error } = await supabase
                 .from('store_orders' as any)
                 .update({ status: newStatus })
-                .in('id', selectedOrderIds);
+                .in('id', updatableIds);
             
             if (error) throw error;
             
-            toast.success(`${selectedOrderIds.length} orders updated to ${newStatus}`);
+            toast.success(`${updatableIds.length} orders updated to ${newStatus}`);
             setSelectedOrderIds([]);
             fetchOrders();
         } catch (e: any) {
@@ -273,8 +476,8 @@ export default function OrderManager() {
 
         const headers = [
             'Order ID', 'Date', 'Customer', 'Email', 
-            'Items Purchased', 'Subtotal (€)', 'Tax/GST (€)', 
-            'Discount (€)', 'Net Revenue (€)', 'Grand Total (€)', 
+            'Items Purchased', 'Subtotal', 'Tax/GST', 
+            'Discount', 'Net Revenue', 'Grand Total', 
             'Status', 'Payment Method', 'Transaction ID', 
             'Shipping Address', 'Admin Notes'
         ];
@@ -282,16 +485,18 @@ export default function OrderManager() {
         const csvContent = [
             headers.join(','),
             ...items.map(o => {
-                const itemTitles = o.order_items?.map(i => `${i.product.title} (x${i.quantity})`).join(' | ') || '';
+                const itemTitles = o.is_plan_order
+                    ? `${o.plan_name || 'Global Plus'} Pass${o.included_products?.length ? ` (${o.included_products.map((p: any) => p.title).join(', ')})` : ''}`
+                    : (o.order_items?.map(i => `${i.product?.title || 'Item'} (x${i.quantity})`).join(' | ') || '');
                 const netRevenue = (Number(o.total_amount) - Number(o.tax_amount || 0)).toFixed(2);
                 const addr = o.shipping_address ? `${o.shipping_address.address}, ${o.shipping_address.city}, ${o.shipping_address.country}` : 'N/A';
                 
                 return [
                     `"${o.id}"`,
-                    `"${format(new Date(o.created_at), 'yyyy-MM-dd HH:mm:ss')}"`, // Quoted to prevent Excel formatting issues
+                    `"${format(new Date(o.created_at), 'yyyy-MM-dd HH:mm:ss')}"`,
                     `"${o.customer?.display_name || ''}"`,
                     `"${o.customer?.email || ''}"`,
-                    `"${itemTitles}"`,
+                    `"${itemTitles.replace(/"/g, '""')}"`,
                     o.subtotal || o.total_amount,
                     o.tax_amount || 0,
                     o.discount_amount || 0,
@@ -355,69 +560,36 @@ export default function OrderManager() {
     };
 
     const generateInvoice = (order: Order) => {
-        const doc = new jsPDF();
-        
-        // Brand Header
-        doc.setFontSize(22);
-        doc.text('ITALOSTUDY', 20, 30);
-        doc.setFontSize(10);
-        doc.text('Educational Resources & Exam Prep', 20, 37);
-        
-        doc.setFontSize(14);
-        doc.text('INVOICE', 150, 30);
-        doc.setFontSize(9);
-        doc.text(`Order ID: #${order.id.split('-')[0].toUpperCase()}`, 150, 37);
-        doc.text(`Date: ${format(new Date(order.created_at), 'dd MMM yyyy')}`, 150, 42);
+        const profileName =
+            order.customer?.first_name || order.customer?.last_name
+                ? `${order.customer?.first_name || ''} ${order.customer?.last_name || ''}`.trim()
+                : order.customer?.display_name;
 
-        // Billing Info
-        doc.setFontSize(10);
-        doc.setFont('helvetica', 'bold');
-        doc.text('Bill To:', 20, 60);
-        doc.setFont('helvetica', 'normal');
-        doc.text(order.customer?.display_name || 'Valued Student', 20, 65);
-        doc.text(order.customer?.email || '', 20, 70);
-
-        if (order.shipping_address?.address) {
-            doc.text(order.shipping_address.address, 20, 75);
-            doc.text(`${order.shipping_address.city || ''}, ${order.shipping_address.country || ''}`, 20, 80);
-        }
-
-        // Table
-        const tableData = order.order_items?.map(item => [
-            item.product.title,
-            item.quantity,
-            `€${Number(item.unit_price).toFixed(2)}`,
-            `€${(item.quantity * item.unit_price).toFixed(2)}`
-        ]) || [];
-
-        autoTable(doc, {
-            startY: 95,
-            head: [['Description', 'Qty', 'Unit Price', 'Total']],
-            body: tableData,
-            theme: 'striped',
-            headStyles: { fillColor: [15, 23, 42], textColor: [255, 255, 255] }
+        downloadStoreInvoice({
+            id: order.id,
+            created_at: order.created_at,
+            subtotal: order.subtotal,
+            tax_amount: order.tax_amount,
+            discount_amount: order.discount_amount,
+            total_amount: order.total_amount,
+            currency: order.currency,
+            regional_amount: order.regional_amount,
+            regional_currency: order.regional_currency,
+            payment_method: order.payment_method,
+            shipping_address: order.shipping_address,
+            order_items: order.order_items,
+            bundleProducts,
+            is_plan_order: order.is_plan_order,
+            plan_id: order.plan_id,
+            plan_name: order.plan_name,
+            plan_expiry_date: order.plan_expiry_date,
+            included_products: order.included_products,
+            customer: {
+                name: order.shipping_address?.name || profileName || 'Valued Customer',
+                email: order.customer?.email || '',
+                phone: order.shipping_address?.phone || order.customer?.phone_number || '',
+            },
         });
-
-        const finalY = (doc as any).lastAutoTable.finalY + 10;
-        
-        // Summary
-        doc.text('Subtotal:', 140, finalY);
-        doc.text(`€${Number(order.subtotal || order.total_amount).toFixed(2)}`, 180, finalY, { align: 'right' });
-        
-        doc.text('Tax (GST):', 140, finalY + 7);
-        doc.text(`€${Number(order.tax_amount || 0).toFixed(2)}`, 180, finalY + 7, { align: 'right' });
-
-        if (order.discount_amount > 0) {
-            doc.text('Discount:', 140, finalY + 14);
-            doc.text(`-€${Number(order.discount_amount).toFixed(2)}`, 180, finalY + 14, { align: 'right' });
-        }
-
-        doc.setFont('helvetica', 'bold');
-        doc.setFontSize(12);
-        doc.text('Total Amount:', 140, finalY + 25);
-        doc.text(`€${Number(order.total_amount).toFixed(2)}`, 180, finalY + 25, { align: 'right' });
-
-        doc.save(`Invoice_${order.id.split('-')[0].toUpperCase()}.pdf`);
     };
 
     const filtered = orders.filter(o => {
@@ -672,7 +844,7 @@ export default function OrderManager() {
                                             />
                                         </td>
                                         <td className="px-6 py-4 text-[11px] font-black text-slate-400 font-mono">
-                                            #{order.id.split('-')[0].toUpperCase()}
+                                            #{order.is_plan_order ? `GP-${order.id.replace(/^GP-/i, '').split('-')[0].toUpperCase()}` : order.id.split('-')[0].toUpperCase()}
                                         </td>
                                         <td className="px-6 py-4">
                                             <div className="flex items-center gap-3">
@@ -686,25 +858,36 @@ export default function OrderManager() {
                                             </div>
                                         </td>
                                         <td className="px-6 py-4">
-                                            <div className="flex gap-1 flex-wrap">
-                                                {order.order_items?.slice(0, 2).map((item, i) => (
-                                                    <span key={i} className={cn(
-                                                        "flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-black uppercase",
-                                                        item.product?.type === 'digital' ? 'bg-[#0f172a] text-white' : 'bg-slate-100 text-slate-600'
-                                                    )}>
-                                                        {item.product?.type === 'digital' ? <Monitor className="w-2.5 h-2.5" /> : <Package className="w-2.5 h-2.5" />}
-                                                        {item.product?.title?.split(' ').slice(0, 2).join(' ')}
+                                            {order.is_plan_order ? (
+                                                <div className="flex gap-1 flex-wrap items-center">
+                                                    <span className="flex items-center gap-1 px-2 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-800 text-[9px] font-black uppercase">
+                                                        {order.plan_name || 'Global Plus'}
                                                     </span>
-                                                ))}
-                                                {(order.order_items?.length || 0) > 2 && (
-                                                    <span className="px-1.5 py-0.5 rounded text-[9px] font-black bg-slate-100 text-slate-500">
-                                                        +{(order.order_items?.length || 0) - 2}
+                                                    <span className="px-1.5 py-0.5 rounded text-[9px] font-black bg-slate-100 text-slate-600">
+                                                        {order.included_products?.length || 0} Books
                                                     </span>
-                                                )}
-                                            </div>
+                                                </div>
+                                            ) : (
+                                                <div className="flex gap-1 flex-wrap">
+                                                    {order.order_items?.slice(0, 2).map((item, i) => (
+                                                        <span key={i} className={cn(
+                                                            "flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-black uppercase",
+                                                            item.product?.type === 'digital' ? 'bg-[#0f172a] text-white' : 'bg-slate-100 text-slate-600'
+                                                        )}>
+                                                            {item.product?.type === 'digital' ? <Monitor className="w-2.5 h-2.5" /> : <Package className="w-2.5 h-2.5" />}
+                                                            {item.product?.title?.split(' ').slice(0, 2).join(' ')}
+                                                        </span>
+                                                    ))}
+                                                    {(order.order_items?.length || 0) > 2 && (
+                                                        <span className="px-1.5 py-0.5 rounded text-[9px] font-black bg-slate-100 text-slate-500">
+                                                            +{(order.order_items?.length || 0) - 2}
+                                                        </span>
+                                                    )}
+                                                </div>
+                                            )}
                                         </td>
                                         <td className="px-6 py-4">
-                                            <p className="text-sm font-black text-[#0f172a]">€{Number(order.total_amount).toFixed(2)}</p>
+                                            <p className="text-sm font-black text-[#0f172a]">{formatInvoiceMoney(order.total_amount, order.currency)}</p>
                                             <p className="text-[9px] font-bold text-slate-400 uppercase tracking-widest">{order.payment_method || 'SECURE'}</p>
                                         </td>
                                         <td className="px-6 py-4 flex justify-center">
@@ -749,7 +932,9 @@ export default function OrderManager() {
                             <div className="px-6 py-5 border-b border-slate-100 flex items-center justify-between">
                                 <div>
                                     <h2 className="font-black text-base text-[#0f172a]">Manage Order</h2>
-                                    <p className="text-[10px] text-slate-400 font-bold tracking-widest uppercase">#{selectedOrder.id.split('-')[0]}</p>
+                                    <p className="text-[10px] text-slate-400 font-bold tracking-widest uppercase">
+                                        #{selectedOrder.is_plan_order ? `GP-${selectedOrder.id.replace(/^GP-/i, '').split('-')[0].toUpperCase()}` : selectedOrder.id.split('-')[0].toUpperCase()}
+                                    </p>
                                 </div>
                                 <button onClick={() => setSelectedOrder(null)} className="p-2 hover:bg-slate-50 rounded-xl transition-colors">
                                     <X className="w-5 h-5 text-slate-400" />
@@ -762,27 +947,27 @@ export default function OrderManager() {
                                     <div className="flex items-center justify-between">
                                         <p className="text-[10px] font-black uppercase tracking-[0.2em] text-slate-400">Order Totals</p>
                                         <button onClick={() => generateInvoice(selectedOrder)} className="flex items-center gap-1 text-[9px] font-black text-indigo-400 uppercase tracking-widest hover:text-white transition-colors">
-                                            <FileText className="w-3 h-3" /> PDF Invoice
+                                            <FileText className="w-3 h-3" /> Invoice
                                         </button>
                                     </div>
                                     <div className="space-y-2">
                                         <div className="flex justify-between text-xs font-semibold text-slate-400">
                                             <span>Subtotal</span>
-                                            <span className="text-white">&euro;{(selectedOrder.subtotal || selectedOrder.total_amount).toFixed(2)}</span>
+                                            <span className="text-white">{formatInvoiceMoney(selectedOrder.subtotal ?? selectedOrder.total_amount, selectedOrder.currency)}</span>
                                         </div>
                                         <div className="flex justify-between text-xs font-semibold text-slate-400">
                                             <span>Tax (GST)</span>
-                                            <span className="text-white">&euro;{(selectedOrder.tax_amount || 0).toFixed(2)}</span>
+                                            <span className="text-white">{formatInvoiceMoney(selectedOrder.tax_amount || 0, selectedOrder.currency)}</span>
                                         </div>
                                         {selectedOrder.discount_amount > 0 && (
                                             <div className="flex justify-between text-xs font-bold text-emerald-400">
                                                 <span>Coupon Discount</span>
-                                                <span>- &euro;{selectedOrder.discount_amount.toFixed(2)}</span>
+                                                <span>- {formatInvoiceMoney(selectedOrder.discount_amount, selectedOrder.currency)}</span>
                                             </div>
                                         )}
                                         <div className="flex justify-between text-xs font-bold text-emerald-400 pt-2 border-t border-white/5">
                                             <span>Net Revenue</span>
-                                            <span>&euro;{(Number(selectedOrder.total_amount) - Number(selectedOrder.tax_amount || 0)).toFixed(2)}</span>
+                                            <span>{formatInvoiceMoney(Number(selectedOrder.total_amount) - Number(selectedOrder.tax_amount || 0), selectedOrder.currency)}</span>
                                         </div>
                                         <div className="border-t border-white/10 pt-3 mt-3 flex justify-between items-center">
                                             <div className="flex flex-col">
@@ -792,10 +977,30 @@ export default function OrderManager() {
                                                     {selectedOrder.payment_intent_id && ` (${selectedOrder.payment_intent_id.slice(0, 8)}...)`}
                                                 </span>
                                             </div>
-                                            <span className="text-2xl font-black">&euro;{selectedOrder.total_amount.toFixed(2)}</span>
+                                            <span className="text-2xl font-black">{formatInvoiceMoney(selectedOrder.total_amount, selectedOrder.currency)}</span>
                                         </div>
                                     </div>
                                 </div>
+
+                                {selectedOrder.is_plan_order && (
+                                    <div className="space-y-3">
+                                        <p className="text-[10px] font-black uppercase tracking-widest text-amber-700">
+                                            {selectedOrder.plan_name || 'Global Plus'} — Included Store Books ({selectedOrder.included_products?.length || 0})
+                                        </p>
+                                        <div className="space-y-2 bg-amber-50/60 border border-amber-200/80 rounded-2xl p-4">
+                                            {(selectedOrder.included_products || []).length === 0 ? (
+                                                <p className="text-xs text-slate-500">No store books linked to this plan yet.</p>
+                                            ) : (
+                                                (selectedOrder.included_products || []).map((prod: any) => (
+                                                    <div key={prod.id} className="flex items-center justify-between gap-2 text-xs font-bold text-slate-800 bg-white rounded-xl px-3 py-2 border border-amber-100">
+                                                        <span className="truncate">{prod.title}</span>
+                                                        <span className="shrink-0 text-[9px] font-black uppercase px-2 py-0.5 rounded bg-emerald-50 text-emerald-700">Included</span>
+                                                    </div>
+                                                ))
+                                            )}
+                                        </div>
+                                    </div>
+                                )}
 
                                 {/* ── Customer Health & History ── */}
                                 <div className="space-y-4">
@@ -853,6 +1058,7 @@ export default function OrderManager() {
                                 </div>
 
                                 {/* ── Manage Order (Status/Tracking) ── */}
+                                {!selectedOrder.is_plan_order && (
                                 <div className="space-y-6 pt-4 border-t border-slate-50">
                                     <div className="space-y-3">
                                         <p className="text-[10px] font-black uppercase tracking-widest text-slate-400">Update Status</p>
@@ -904,9 +1110,11 @@ export default function OrderManager() {
                                         />
                                     </div>
                                 </div>
+                                )}
                             </div>
 
                             {/* Save button */}
+                            {!selectedOrder.is_plan_order && (
                             <div className="p-8 border-t border-slate-50 shrink-0 bg-white">
                                 <button
                                     onClick={saveOrder}
@@ -919,6 +1127,7 @@ export default function OrderManager() {
                                     {isUpdating ? <><Loader2 className="w-4 h-4 animate-spin" /> Saving Changes...</> : <><CheckCircle2 className="w-4 h-4" /> Finalize Order Update</>}
                                 </button>
                             </div>
+                            )}
                         </motion.div>
                     </div>
                 )}

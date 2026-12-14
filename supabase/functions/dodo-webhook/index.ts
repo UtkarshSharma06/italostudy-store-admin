@@ -233,6 +233,56 @@ Deno.serve(async (req: Request) => {
                 }
             }
 
+            // 1b. Check if this is a one-time plan transaction (e.g. Global Plus or custom Admin plan)
+            if (matchedStoreTxn && matchedStoreTxn.plan_id && !['STORE_ORDER', 'COURSE'].includes(matchedStoreTxn.plan_id)) {
+                if (matchedStoreTxn.status !== 'completed') {
+                    await supabaseAdmin
+                        .from('transactions')
+                        .update({
+                            status: 'completed',
+                            provider_transaction_id: paymentId || checkoutSessionId || matchedStoreTxn.id,
+                            metadata: {
+                                ...(matchedStoreTxn.metadata || {}),
+                                payment_id: paymentId,
+                                dodo_payment_id: paymentId,
+                                dodo_session_id: checkoutSessionId || matchedStoreTxn.metadata?.dodo_session_id || null,
+                                webhook_event: eventType,
+                                verified_at: new Date().toISOString(),
+                            },
+                        })
+                        .eq('id', matchedStoreTxn.id);
+                }
+
+                const durVal = matchedStoreTxn.duration_value || matchedStoreTxn.metadata?.duration_value || 1;
+                const durUnit = matchedStoreTxn.duration_unit || matchedStoreTxn.metadata?.duration_unit || 'months';
+                const { data: prof } = await supabaseAdmin
+                    .from('profiles')
+                    .select('subscription_expiry_date')
+                    .eq('id', matchedStoreTxn.user_id)
+                    .single();
+                let newExpiry = prof?.subscription_expiry_date && new Date(prof.subscription_expiry_date) > new Date()
+                    ? new Date(prof.subscription_expiry_date)
+                    : new Date();
+                if (durUnit === 'years') newExpiry.setFullYear(newExpiry.getFullYear() + durVal);
+                else if (durUnit === 'days') newExpiry.setDate(newExpiry.getDate() + durVal);
+                else newExpiry.setMonth(newExpiry.getMonth() + durVal);
+
+                const oneTimeTier = matchedStoreTxn.plan_id === 'pro' ? 'pro' : ['explorer', 'free'].includes(matchedStoreTxn.plan_id) ? 'initiate' : 'global';
+                await supabaseAdmin
+                    .from('profiles')
+                    .update({
+                        selected_plan: matchedStoreTxn.plan_id,
+                        subscription_tier: oneTimeTier,
+                        subscription_expiry_date: newExpiry.toISOString(),
+                        payment_provider: 'dodo',
+                        provider_subscription_id: paymentId || checkoutSessionId || matchedStoreTxn.id,
+                        updated_at: new Date().toISOString(),
+                    })
+                    .eq('id', matchedStoreTxn.user_id);
+
+                return jsonRes({ received: true, action: 'one_time_plan_fulfilled', plan_id: matchedStoreTxn.plan_id });
+            }
+
             // 2. Otherwise it could be a course payment.
             const { data: courseTxns, error: cTxnErr } = await supabaseAdmin
                 .from('course_transactions')
@@ -308,7 +358,7 @@ Deno.serve(async (req: Request) => {
         const originalTxn = originalTxns[0];
 
         let targetTransactionId = originalTxn.id;
-        const isStoreTransaction = !['global', 'elite', 'pro', 'explorer'].includes(originalTxn.plan_id || '');
+        const isStoreTransaction = !['global', 'global_plus', 'elite', 'pro', 'explorer'].includes(originalTxn.plan_id || '');
 
         if (originalTxn.status === 'pending') {
             console.log(`Processing initial Dodo payment for txn=${originalTxn.id}`);
@@ -391,6 +441,7 @@ Deno.serve(async (req: Request) => {
             let targetTier = 'pro';
             switch (originalTxn.plan_id) {
                 case 'global':
+                case 'global_plus':
                 case 'elite': targetTier = 'global'; break;
                 case 'pro': targetTier = 'pro'; break;
                 case 'explorer': targetTier = 'initiate'; break;

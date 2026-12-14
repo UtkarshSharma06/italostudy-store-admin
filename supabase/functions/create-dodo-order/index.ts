@@ -52,6 +52,7 @@ serve(async (req: Request) => {
             storeOrderId,
             billingCountry,
             originUrl,
+            isOneTime,
         } = body;
 
         if (!transactionId) return jsonRes({ error: 'transactionId is required' });
@@ -138,7 +139,8 @@ serve(async (req: Request) => {
 
         let subData: any = {};
         let payData: any = {};
-        let dodoEndpointUsed = isStoreOrder ? 'checkouts' : 'subscriptions';
+        const isOneTimePlan = Boolean(isOneTime) || txn.plan_id === 'global_plus';
+        let dodoEndpointUsed = (isStoreOrder || isOneTimePlan) ? 'checkouts' : 'subscriptions';
 
         if (isStoreOrder) {
             // Dynamic one-time store cart checkout via variable-amount Dodo product
@@ -340,6 +342,73 @@ serve(async (req: Request) => {
                     if (!checkoutUrl) err3 = linkText;
                 } catch (e: any) {
                     err3 = e.message;
+                }
+            }
+        } else if (isOneTimePlan) {
+            // ── One-time Plan Pass (e.g. Global Plus): Checkout Session / Payment Link ─
+            try {
+                const oneTimeSessPayload: Record<string, any> = {
+                    billing_address: { country: dodoCountry },
+                    minimal_address: true,
+                    product_cart: [{
+                        product_id: resolvedProductId,
+                        quantity: 1,
+                    }],
+                    return_url: returnUrl,
+                    customer: {
+                        email: user.email || '',
+                        name: user.user_metadata?.full_name || user.user_metadata?.name || 'Customer',
+                    },
+                    metadata: {
+                        transaction_id: transactionId,
+                        user_id: user.id,
+                        plan_id: txn.plan_id,
+                        source: 'italostudy_one_time_plan',
+                    },
+                };
+                if (hasDiscount) oneTimeSessPayload.discount_codes = discountCodes;
+
+                const sessRes = await fetch(`${apiBase}/checkouts`, {
+                    method: 'POST',
+                    headers: { 'Authorization': `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+                    body: JSON.stringify(oneTimeSessPayload),
+                });
+                const sessText = await sessRes.text();
+                try { payData = JSON.parse(sessText); } catch {}
+                checkoutUrl = payData?.checkout_url || payData?.payment_link || payData?.url || null;
+                if (!checkoutUrl) err1 = sessText;
+            } catch (e: any) {
+                err1 = e.message;
+            }
+
+            if (!checkoutUrl) {
+                dodoEndpointUsed = 'payment-links';
+                try {
+                    const linkPayload: Record<string, any> = {
+                        payment_link: true,
+                        billing: { country: dodoCountry },
+                        product_cart: [{ product_id: resolvedProductId, quantity: 1 }],
+                        return_url: returnUrl,
+                        customer: { email: user.email || '', name: user.user_metadata?.full_name || user.user_metadata?.name || 'Customer' },
+                        metadata: {
+                            transaction_id: transactionId,
+                            user_id: user.id,
+                            plan_id: txn.plan_id,
+                            source: 'italostudy_one_time_plan',
+                        },
+                    };
+                    if (hasDiscount) linkPayload.discount_codes = discountCodes;
+                    const linkRes = await fetch(`${apiBase}/payment-links`, {
+                        method: 'POST',
+                        headers: { 'Authorization': `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+                        body: JSON.stringify(linkPayload),
+                    });
+                    const linkText = await linkRes.text();
+                    try { payData = JSON.parse(linkText); } catch {}
+                    checkoutUrl = payData?.payment_link || payData?.checkout_url || payData?.url || null;
+                    if (!checkoutUrl) err2 = linkText;
+                } catch (e: any) {
+                    err2 = e.message;
                 }
             }
         } else {

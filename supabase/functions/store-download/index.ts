@@ -234,12 +234,13 @@ serve(async (req: Request) => {
       { data: userProfile },
       { data: product, error: productError },
       { data: recentLogs },
+      { data: pricingSetting },
     ] = await Promise.all([
       directQuery,
       bundleQuery,
       supabaseClient
         .from('profiles')
-        .select('email, first_name, last_name, display_name, phone_number, role')
+        .select('email, first_name, last_name, display_name, phone_number, role, selected_plan, subscription_expiry_date')
         .eq('id', user.id)
         .maybeSingle(),
       supabaseClient
@@ -253,6 +254,11 @@ serve(async (req: Request) => {
         .eq('user_id', user.id)
         .eq('product_id', product_id)
         .gte('created_at', sinceIso),
+      supabaseClient
+        .from('system_settings')
+        .select('value')
+        .eq('key', 'pricing_plans')
+        .maybeSingle(),
     ])
 
     let orderId = ''
@@ -278,6 +284,31 @@ serve(async (req: Request) => {
         hasAccess = true
         orderId = (sortedBundle[0] as any).store_orders?.id || ''
         orderShippingAddress = (sortedBundle[0] as any).store_orders?.shipping_address || null
+      }
+    }
+
+    if (!hasAccess && userProfile?.selected_plan && !['', 'explorer', 'free'].includes(String(userProfile.selected_plan))) {
+      const expiryOk = !userProfile.subscription_expiry_date || new Date(userProfile.subscription_expiry_date).getTime() > Date.now()
+      const plansArr = (pricingSetting?.value as any)?.plans
+      if (expiryOk && Array.isArray(plansArr)) {
+        const matchedPlan = plansArr.find((p: any) => p.id === userProfile.selected_plan)
+        const includedIds: string[] = Array.isArray(matchedPlan?.includedProductIds) ? matchedPlan.includedProductIds : []
+        if (includedIds.includes(product_id)) {
+          hasAccess = true
+          orderId = `PLAN-${String(userProfile.selected_plan).toUpperCase()}`
+        } else if (includedIds.length > 0) {
+          const { data: includedBundles } = await supabaseClient
+            .from('store_products')
+            .select('id')
+            .in('id', includedIds)
+            .eq('is_bundle', true)
+            .contains('bundle_items', [product_id])
+            .limit(1)
+          if (includedBundles && includedBundles.length > 0) {
+            hasAccess = true
+            orderId = `PLAN-${String(userProfile.selected_plan).toUpperCase()}`
+          }
+        }
       }
     }
 
