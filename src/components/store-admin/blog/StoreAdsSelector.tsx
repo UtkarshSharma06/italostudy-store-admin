@@ -97,7 +97,7 @@ export default function StoreAdsSelector({ formData, setFormData }: StoreAdsSele
                   </div>
                   <div className="flex-1 min-w-0">
                     <h4 className="text-sm font-bold text-slate-900 dark:text-white truncate">{p.title}</h4>
-                    <p className="text-xs font-black text-indigo-600">€{p.discount_price || p.price}</p>
+                    <p className="text-xs font-black text-indigo-600">€{p.price}</p>
                   </div>
                   <Button
                     type="button"
@@ -157,8 +157,10 @@ export default function StoreAdsSelector({ formData, setFormData }: StoreAdsSele
                         <div>
                           <h5 className="font-bold text-slate-900 dark:text-white text-sm">{p.title}</h5>
                           <div className="flex items-center gap-2">
-                            <span className="text-xs font-black text-indigo-600">€{p.discount_price || p.price}</span>
-                            {p.discount_price && <span className="text-[10px] text-slate-400 line-through">€{p.price}</span>}
+                            <span className="text-xs font-black text-indigo-600">€{p.price}</span>
+                            {p.discount_price && Number(p.discount_price) > Number(p.price) && (
+                              <span className="text-[10px] text-slate-400 line-through">€{p.discount_price}</span>
+                            )}
                           </div>
                         </div>
                       </div>
