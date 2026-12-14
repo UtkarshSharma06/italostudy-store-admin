@@ -263,7 +263,10 @@ export function buildStoreInvoiceHtml(order: InvoiceInput, originUrl?: string): 
         .total-row.grand > span:last-child { font-family: 'Outfit', sans-serif; font-weight: 800; font-size: 26px; color: #0f172a; }
         .total-row.discount { color: #10b981; }
 
-        .footer { margin-top: 56px; text-align: center; border-top: 1px solid #f1f5f9; padding-top: 28px; }
+        .footer { margin-top: 48px; text-align: center; border-top: 1px solid #f1f5f9; padding-top: 24px; }
+        .support-box { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 14px; padding: 14px 18px; margin: 28px 0 0; display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+        .support-box-title { font-size: 10px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.14em; color: #64748b; }
+        .support-box-value { font-size: 13px; font-weight: 700; color: #0f172a; }
         .footer p { font-size: 11px; color: #64748b; font-weight: 500; margin: 4px 0; }
         .footer .legal-line { font-weight: 800; color: #0f172a; letter-spacing: 0.04em; text-transform: uppercase; margin-top: 8px; }
 
@@ -367,6 +370,14 @@ export function buildStoreInvoiceHtml(order: InvoiceInput, originUrl?: string): 
                 <span>${formatInvoiceMoney(order.regional_amount, order.regional_currency)}</span>
             </div>
             ` : ''}
+        </div>
+
+        <div class="support-box">
+            <div>
+                <div class="support-box-title">Contact Support</div>
+                <div class="support-box-value">Need help with your order or invoice? Email info@italostudy.com</div>
+            </div>
+            <div style="font-size:12px; font-weight:700; color:#4f46e5;">info@italostudy.com</div>
         </div>
 
         <div class="footer">
