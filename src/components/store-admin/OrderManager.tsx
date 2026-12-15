@@ -11,7 +11,7 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { cn } from '@/lib/utils';
-import { format, startOfMonth, endOfMonth, subDays, isWithinInterval, startOfDay, endOfDay } from 'date-fns';
+import { format, startOfMonth, endOfMonth, subDays, isWithinInterval, startOfDay, endOfDay, isToday } from 'date-fns';
 import { toast } from 'sonner';
 import {
     AreaChart, Area, XAxis, YAxis, CartesianGrid,
@@ -55,6 +55,9 @@ interface Order {
     payment_method: string | null;
     payment_intent_id: string | null;
     is_plan_order?: boolean;
+    plan_source?: 'transaction' | 'profile';
+    plan_txn_id?: string | null;
+    plan_txn_metadata?: Record<string, any> | null;
     plan_id?: string;
     plan_name?: string;
     plan_expiry_date?: string | null;
@@ -82,6 +85,28 @@ const statusConfig: Record<string, { label: string; icon: any; color: string; bg
 
 const ALL_STATUSES = ['all', 'pending', 'paid', 'shipped', 'delivered', 'cancelled', 'refunded'];
 
+const PAID_STATUSES = new Set<Order['status']>(['paid', 'shipped', 'delivered']);
+
+const APPROX_EUR_RATES: Record<string, number> = {
+    EUR: 1,
+    USD: 1.08,
+    GBP: 0.85,
+    INR: 90,
+    PKR: 300,
+    BDT: 128,
+    TRY: 38,
+    AED: 3.97,
+    SAR: 4.05,
+};
+
+const toEurAmount = (amount: number | null | undefined, currency?: string | null): number => {
+    const val = Number(amount || 0);
+    if (!Number.isFinite(val)) return 0;
+    const code = (currency || 'EUR').toUpperCase();
+    const rate = APPROX_EUR_RATES[code] || 1;
+    return val / rate;
+};
+
 export default function OrderManager() {
     const [orders,         setOrders]         = useState<Order[]>([]);
     const [isLoading,      setIsLoading]      = useState(true);
@@ -97,7 +122,6 @@ export default function OrderManager() {
         start: subDays(new Date(), 30),
         end: new Date()
     });
-    const [priceRange,       setPriceRange]       = useState({ min: 0, max: 1000 });
     const [orderLogs,        setOrderLogs]        = useState<OrderLog[]>([]);
     const [customerHistory,  setCustomerHistory]  = useState<{ count: number, total: number }>({ count: 0, total: 0 });
     const [bundleProducts,   setBundleProducts]   = useState<Record<string, any>>({});
@@ -234,9 +258,9 @@ export default function OrderManager() {
 
                 const [{ data: planTxns }, { data: planProfiles }] = await Promise.all([
                     (supabase.from('transactions') as any)
-                        .select('id, user_id, plan_id, amount, currency, payment_method, provider_transaction_id, status, created_at')
+                        .select('id, user_id, plan_id, amount, currency, payment_method, provider_transaction_id, status, created_at, metadata')
                         .in('plan_id', qualifyingPlanIds)
-                        .eq('status', 'completed')
+                        .in('status', ['completed', 'refunded', 'failed', 'pending'])
                         .order('created_at', { ascending: false })
                         .limit(200),
                     (supabase.from('profiles') as any)
@@ -245,7 +269,11 @@ export default function OrderManager() {
                         .limit(200),
                 ]);
 
-                const txnUserIds = Array.from(new Set((planTxns || []).map((t: any) => t.user_id).filter(Boolean)));
+                const visiblePlanTxns = (planTxns || []).filter(
+                    (t: any) => t.status === 'completed' || t.status === 'refunded' || Boolean(t.metadata?.store_admin_status)
+                );
+
+                const txnUserIds = Array.from(new Set(visiblePlanTxns.map((t: any) => t.user_id).filter(Boolean)));
                 const profileMap = new Map<string, any>();
                 (planProfiles || []).forEach((pr: any) => profileMap.set(pr.id, pr));
 
@@ -258,8 +286,21 @@ export default function OrderManager() {
                 }
 
                 const usersWithTxn = new Set<string>();
-                (planTxns || []).forEach((txn: any) => {
-                    usersWithTxn.add(`${txn.user_id}:${txn.plan_id}`);
+                visiblePlanTxns.forEach((txn: any) => {
+                    const adminOverride = txn.metadata?.store_admin_status;
+                    const mappedStatus: Order['status'] =
+                        adminOverride && statusConfig[adminOverride]
+                            ? (adminOverride as Order['status'])
+                            : txn.status === 'completed'
+                                ? 'paid'
+                                : txn.status === 'refunded'
+                                    ? 'refunded'
+                                    : txn.status === 'failed'
+                                        ? 'cancelled'
+                                        : 'pending';
+                    if (mappedStatus === 'paid') {
+                        usersWithTxn.add(`${txn.user_id}:${txn.plan_id}`);
+                    }
                     const p = planMap.get(txn.plan_id);
                     const cust = profileMap.get(txn.user_id);
                     const includedList = resolveBooksForPlan(txn.plan_id);
@@ -271,17 +312,20 @@ export default function OrderManager() {
                         discount_amount: 0,
                         total_amount: Number(txn.amount || 0),
                         currency: (txn.currency || 'EUR').toUpperCase(),
-                        status: 'paid',
+                        status: mappedStatus,
                         shipping_address: null,
                         tracking_number: null,
                         tracking_url: null,
-                        admin_notes: null,
+                        admin_notes: txn.metadata?.admin_notes || null,
                         user_id: txn.user_id,
                         customer: cust || { display_name: 'Student', email: '' },
                         order_items: [],
                         payment_method: txn.payment_method || 'SECURE GATEWAY',
                         payment_intent_id: txn.provider_transaction_id || null,
                         is_plan_order: true,
+                        plan_source: 'transaction',
+                        plan_txn_id: txn.id,
+                        plan_txn_metadata: txn.metadata || {},
                         plan_id: txn.plan_id,
                         plan_name: p?.name || 'Global Plus',
                         plan_expiry_date: cust?.subscription_expiry_date || null,
@@ -316,6 +360,9 @@ export default function OrderManager() {
                         payment_method: 'GLOBAL PLUS PASS',
                         payment_intent_id: null,
                         is_plan_order: true,
+                        plan_source: 'profile',
+                        plan_txn_id: null,
+                        plan_txn_metadata: null,
                         plan_id: pr.selected_plan,
                         plan_name: p?.name || 'Global Plus',
                         plan_expiry_date: pr.subscription_expiry_date || null,
@@ -387,6 +434,100 @@ export default function OrderManager() {
         
         const oldStatus = selectedOrder.status;
         const newStatus = editStatus;
+
+        if (selectedOrder.is_plan_order) {
+            try {
+                const txnStatus =
+                    newStatus === 'paid' || newStatus === 'shipped' || newStatus === 'delivered'
+                        ? 'completed'
+                        : newStatus === 'refunded'
+                            ? 'refunded'
+                            : newStatus === 'cancelled'
+                                ? 'failed'
+                                : 'pending';
+                const shouldRevoke = newStatus === 'cancelled' || newStatus === 'refunded' || newStatus === 'pending';
+
+                if (selectedOrder.plan_source === 'transaction' && selectedOrder.plan_txn_id) {
+                    const nextMetadata = {
+                        ...(selectedOrder.plan_txn_metadata || {}),
+                        store_admin_status: newStatus,
+                        admin_notes: editNotes || null,
+                        admin_updated_at: new Date().toISOString(),
+                        previous_status: oldStatus,
+                    };
+                    const { error: txnErr } = await (supabase.from('transactions') as any)
+                        .update({ status: txnStatus, metadata: nextMetadata })
+                        .eq('id', selectedOrder.plan_txn_id);
+                    if (txnErr) throw txnErr;
+                }
+
+                if (shouldRevoke) {
+                    let profileQuery = (supabase.from('profiles') as any)
+                        .update({
+                            selected_plan: 'explorer',
+                            subscription_tier: 'initiate',
+                            subscription_expiry_date: null,
+                        })
+                        .eq('id', selectedOrder.user_id);
+
+                    if (selectedOrder.plan_source === 'transaction' && selectedOrder.plan_id) {
+                        profileQuery = profileQuery.eq('selected_plan', selectedOrder.plan_id);
+                    }
+
+                    const { error: profErr } = await profileQuery;
+                    if (profErr) throw profErr;
+
+                    if (selectedOrder.plan_source === 'profile' && selectedOrder.plan_id) {
+                        await (supabase.from('transactions') as any)
+                            .update({
+                                status: txnStatus,
+                                metadata: {
+                                    store_admin_status: newStatus,
+                                    admin_notes: editNotes || null,
+                                    admin_updated_at: new Date().toISOString(),
+                                },
+                            })
+                            .eq('user_id', selectedOrder.user_id)
+                            .eq('plan_id', selectedOrder.plan_id)
+                            .eq('status', 'completed');
+                    }
+
+                    toast.success(`${selectedOrder.plan_name || 'Global Plus'} marked ${newStatus} and Store books access revoked!`);
+                } else {
+                    const baseDate = selectedOrder.plan_expiry_date && new Date(selectedOrder.plan_expiry_date).getTime() > Date.now()
+                        ? new Date(selectedOrder.plan_expiry_date)
+                        : (() => {
+                            const d = new Date(selectedOrder.created_at || Date.now());
+                            d.setFullYear(d.getFullYear() + 1);
+                            if (d.getTime() <= Date.now()) {
+                                const future = new Date();
+                                future.setFullYear(future.getFullYear() + 1);
+                                return future;
+                            }
+                            return d;
+                        })();
+
+                    const { error: profErr } = await (supabase.from('profiles') as any)
+                        .update({
+                            selected_plan: selectedOrder.plan_id || 'global_plus',
+                            subscription_tier: 'global',
+                            subscription_expiry_date: baseDate.toISOString(),
+                        })
+                        .eq('id', selectedOrder.user_id);
+                    if (profErr) throw profErr;
+
+                    toast.success(`${selectedOrder.plan_name || 'Global Plus'} pass updated!`);
+                }
+
+                await fetchOrders();
+                setSelectedOrder(null);
+            } catch (err: any) {
+                toast.error('Failed to update pass: ' + (err.message || 'Unknown error'));
+            } finally {
+                setIsUpdating(false);
+            }
+            return;
+        }
 
         const { error } = await (supabase.from('store_orders' as any) as any)
             .update({
@@ -521,18 +662,19 @@ export default function OrderManager() {
     };
 
     const generateMarketReport = () => {
-        // Daily aggregation for the last 30 days
+        // Daily aggregation for the last 30 days (paid/fulfilled orders only)
+        const paidOrders = orders.filter(o => PAID_STATUSES.has(o.status));
         const days = Array.from({ length: 30 }, (_, i) => {
             const d = subDays(new Date(), i);
             const dateStr = format(d, 'yyyy-MM-dd');
-            const dayOrders = orders.filter(o => format(new Date(o.created_at), 'yyyy-MM-dd') === dateStr);
+            const dayOrders = paidOrders.filter(o => format(new Date(o.created_at), 'yyyy-MM-dd') === dateStr);
             
             return {
                 date: dateStr,
                 count: dayOrders.length,
-                revenue: dayOrders.reduce((sum, o) => sum + Number(o.total_amount), 0),
-                tax: dayOrders.reduce((sum, o) => sum + Number(o.tax_amount || 0), 0),
-                net: dayOrders.reduce((sum, o) => sum + (Number(o.total_amount) - Number(o.tax_amount || 0)), 0)
+                revenue: dayOrders.reduce((sum, o) => sum + toEurAmount(o.total_amount, o.currency), 0),
+                tax: dayOrders.reduce((sum, o) => sum + toEurAmount(o.tax_amount, o.currency), 0),
+                net: dayOrders.reduce((sum, o) => sum + toEurAmount(Number(o.total_amount) - Number(o.tax_amount || 0), o.currency), 0)
             };
         }).reverse();
 
@@ -604,20 +746,20 @@ export default function OrderManager() {
         const orderDate = new Date(o.created_at);
         const matchDate = (!dateRange.start || orderDate >= startOfDay(dateRange.start)) && 
                           (!dateRange.end || orderDate <= endOfDay(dateRange.end));
-        
-        const matchPrice = o.total_amount >= priceRange.min && o.total_amount <= priceRange.max;
 
-        return matchSearch && matchStatus && matchDate && matchPrice;
+        return matchSearch && matchStatus && matchDate;
     });
 
-    // Analytics Prep
+    // Analytics Prep (paid/fulfilled orders only, normalized to EUR)
+    const paidOrders = orders.filter(o => PAID_STATUSES.has(o.status));
     const analyticsData = Array.from({ length: 14 }, (_, i) => {
         const d = subDays(new Date(), 13 - i);
+        const dayKey = format(d, 'yyyy-MM-dd');
         const dateStr = format(d, 'MMM dd');
-        const dayOrders = orders.filter(o => format(new Date(o.created_at), 'MMM dd') === dateStr);
+        const dayOrders = paidOrders.filter(o => format(new Date(o.created_at), 'yyyy-MM-dd') === dayKey);
         return {
             name: dateStr,
-            revenue: dayOrders.reduce((sum, o) => sum + Number(o.total_amount), 0),
+            revenue: Number(dayOrders.reduce((sum, o) => sum + toEurAmount(o.total_amount, o.currency), 0).toFixed(2)),
             count: dayOrders.length
         };
     });
@@ -686,20 +828,30 @@ export default function OrderManager() {
                         <div className="space-y-6 border-l border-slate-800 pl-8">
                             <h3 className="text-sm font-black uppercase tracking-widest text-slate-400">Conversion Core</h3>
                             <div className="space-y-4">
-                                {orders.slice(0, 3).map(o => (
-                                    <div key={o.id} className="flex items-center justify-between p-4 rounded-2xl bg-white/5 border border-white/5">
-                                        <div className="flex items-center gap-3">
-                                            <div className="w-8 h-8 rounded-full bg-indigo-500/20 flex items-center justify-center text-indigo-400 text-xs font-bold">
-                                                {o.customer?.display_name?.charAt(0) || 'U'}
-                                            </div>
-                                            <div>
-                                                <p className="text-xs font-bold truncate w-24">{o.customer?.display_name || 'Guest'}</p>
-                                                <p className="text-[9px] text-slate-500">{format(new Date(o.created_at), 'HH:mm')} Today</p>
-                                            </div>
-                                        </div>
-                                        <p className="text-xs font-black text-emerald-400">+€{o.total_amount}</p>
+                                {paidOrders.length === 0 ? (
+                                    <div className="p-4 rounded-2xl bg-white/5 border border-white/5 text-xs text-slate-400">
+                                        No paid conversions yet.
                                     </div>
-                                ))}
+                                ) : paidOrders.slice(0, 3).map(o => {
+                                    const created = new Date(o.created_at);
+                                    const dateLabel = isToday(created)
+                                        ? `${format(created, 'HH:mm')} · Today`
+                                        : format(created, 'dd MMM · HH:mm');
+                                    return (
+                                        <div key={o.id} className="flex items-center justify-between p-4 rounded-2xl bg-white/5 border border-white/5">
+                                            <div className="flex items-center gap-3">
+                                                <div className="w-8 h-8 rounded-full bg-indigo-500/20 flex items-center justify-center text-indigo-400 text-xs font-bold">
+                                                    {o.customer?.display_name?.charAt(0) || 'U'}
+                                                </div>
+                                                <div>
+                                                    <p className="text-xs font-bold truncate w-24">{o.customer?.display_name || 'Guest'}</p>
+                                                    <p className="text-[9px] text-slate-500">{dateLabel}</p>
+                                                </div>
+                                            </div>
+                                            <p className="text-xs font-black text-emerald-400">+{formatInvoiceMoney(o.total_amount, o.currency)}</p>
+                                        </div>
+                                    );
+                                })}
                                 <button 
                                     onClick={generateMarketReport}
                                     className="w-full py-4 rounded-2xl bg-white text-[#0f172a] text-[10px] font-black uppercase tracking-widest flex items-center justify-center gap-2 hover:bg-slate-100 transition-all shadow-sm"
@@ -1058,12 +1210,13 @@ export default function OrderManager() {
                                 </div>
 
                                 {/* ── Manage Order (Status/Tracking) ── */}
-                                {!selectedOrder.is_plan_order && (
                                 <div className="space-y-6 pt-4 border-t border-slate-50">
                                     <div className="space-y-3">
                                         <p className="text-[10px] font-black uppercase tracking-widest text-slate-400">Update Status</p>
-                                        <div className="grid grid-cols-3 gap-2">
-                                            {Object.entries(statusConfig).map(([key, conf]) => {
+                                        <div className={cn("grid gap-2", selectedOrder.is_plan_order ? "grid-cols-2" : "grid-cols-3")}>
+                                            {Object.entries(statusConfig)
+                                                .filter(([key]) => !selectedOrder.is_plan_order || !['shipped', 'delivered'].includes(key))
+                                                .map(([key, conf]) => {
                                                 const Icon = conf.icon;
                                                 return (
                                                     <button
@@ -1079,6 +1232,11 @@ export default function OrderManager() {
                                                 );
                                             })}
                                         </div>
+                                        {selectedOrder.is_plan_order && ['cancelled', 'refunded', 'pending'].includes(editStatus) && (
+                                            <p className="text-[11px] font-semibold text-rose-600 bg-rose-50 border border-rose-100 rounded-xl px-3.5 py-2.5">
+                                                Saving this status will immediately revoke the student&apos;s {selectedOrder.plan_name || 'Global Plus'} plan and remove access to all included Store books.
+                                            </p>
+                                        )}
                                     </div>
 
                                     {selectedOrder.order_items?.some(i => i.product?.type === 'physical') && (
@@ -1110,11 +1268,9 @@ export default function OrderManager() {
                                         />
                                     </div>
                                 </div>
-                                )}
                             </div>
 
                             {/* Save button */}
-                            {!selectedOrder.is_plan_order && (
                             <div className="p-8 border-t border-slate-50 shrink-0 bg-white">
                                 <button
                                     onClick={saveOrder}
@@ -1127,7 +1283,6 @@ export default function OrderManager() {
                                     {isUpdating ? <><Loader2 className="w-4 h-4 animate-spin" /> Saving Changes...</> : <><CheckCircle2 className="w-4 h-4" /> Finalize Order Update</>}
                                 </button>
                             </div>
-                            )}
                         </motion.div>
                     </div>
                 )}
